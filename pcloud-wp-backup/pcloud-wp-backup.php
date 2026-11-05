@@ -9,7 +9,7 @@
  * Plugin URI: https://www.pcloud.com
  * Summary: pCloud WP Backup plugin
  * Description: pCloud WP Backup has been created to make instant backups of your blog and its data, regularly.
- * Version: 2.0.11
+ * Version: 2.0.12
  * Requires PHP: 8.0
  * Author: pCloud
  * URI: https://www.pcloud.com
@@ -26,6 +26,7 @@ use Pcloud\Classes\wp2pcloudfilebackup;
 use Pcloud\Classes\wp2pcloudfilerestore;
 use Pcloud\Classes\wp2pcloudfuncs;
 use Pcloud\Classes\wp2pcloudlogger;
+use Pcloud\Classes\WP2PcloudNotifier;
 use Pcloud\Classes\WP2PcloudRatingPrompt;
 use Pcloud\Classes\WP2PcloudUploadException;
 
@@ -57,6 +58,22 @@ if ( ! defined( 'PCLOUD_EXCLUDE_FILES' ) ) {
 }
 if ( ! defined( 'PCLOUD_EXCLUDE_TABLES' ) ) {
 	define( 'PCLOUD_EXCLUDE_TABLES', 'wp2pcl_exclude_tables' ); // Newline-separated table names left out of the DB dump.
+}
+// v2.0.12 — retention (opt-in) and email notifications (opt-in).
+if ( ! defined( 'PCLOUD_RETENTION_ENABLED' ) ) {
+	define( 'PCLOUD_RETENTION_ENABLED', 'wp2pcl_retention_enabled' ); // '1' = delete old backup folders on pCloud after each successful backup.
+}
+if ( ! defined( 'PCLOUD_RETENTION_KEEP' ) ) {
+	define( 'PCLOUD_RETENTION_KEEP', 'wp2pcl_retention_keep' ); // How many most-recent backups to keep (min 2).
+}
+if ( ! defined( 'PCLOUD_NOTIFY_EMAIL' ) ) {
+	define( 'PCLOUD_NOTIFY_EMAIL', 'wp2pcl_notify_email' ); // Recipient; empty = the site admin email.
+}
+if ( ! defined( 'PCLOUD_NOTIFY_ON_FAIL' ) ) {
+	define( 'PCLOUD_NOTIFY_ON_FAIL', 'wp2pcl_notify_on_fail' ); // '1' = email when a backup fails.
+}
+if ( ! defined( 'PCLOUD_NOTIFY_ON_SUCCESS' ) ) {
+	define( 'PCLOUD_NOTIFY_ON_SUCCESS', 'wp2pcl_notify_on_success' ); // '1' = email when a backup completes.
 }
 if ( ! defined( 'PCLOUD_OPERATION' ) ) {
 	define( 'PCLOUD_OPERATION', 'wp2pcl_operation' );
@@ -107,7 +124,7 @@ if ( ! defined( 'PCLOUD_PLUGIN_MIN_PHP_VERSION' ) ) {
 if ( ! defined( 'PCLOUD_PLUGIN_VERSION' ) ) {
 	// Single source of truth for the running version: drives the upgrade routine and the
 	// cache-busting `ver` on our JS/CSS. Keep in sync with the `Version:` header above.
-	define( 'PCLOUD_PLUGIN_VERSION', '2.0.11' );
+	define( 'PCLOUD_PLUGIN_VERSION', '2.0.12' );
 }
 
 // The maximum number of failures allowed.
@@ -210,6 +227,8 @@ function wp2pcl_ajax_process_request(): void {
 	} catch ( \Pcloud\Classes\WP2PcloudBackupException $e ) {
 		wp2pclouddebugger::log( 'ajax: backup exception caught: ' . $e->getMessage() );
 		wp2pcloudfuncs::set_operation();
+		wp2pcloudfuncs::set_stored_val( PCLOUD_HAS_ACTIVITY, '0' );
+		WP2PcloudNotifier::backup_failed( $e->getMessage() );
 		echo wp_json_encode( array(
 			'status'   => 90,
 			'message'  => 'Backup failed: ' . $e->getMessage(),
@@ -225,6 +244,49 @@ function wp2pcl_ajax_process_request(): void {
 		) );
 	}
 	die();
+}
+
+/**
+ * GET a pCloud API endpoint and decode the JSON reply, retrying transport failures.
+ *
+ * v2.0.12: `restore_archive()` used to call `getfilelink` once per file and silently
+ * dropped any file whose call failed, so a single transient network error produced a
+ * partial restore (site files without the database, or a missing archive) that still
+ * ended with "Backup - restored!". Seen in the integration suite's `slow` scenario.
+ *
+ * @param string $url      Full API URL (with access_token).
+ * @param string $what     Short label for the debug log.
+ * @param int    $attempts Attempts before giving up (filter `pcloud_api_get_attempts`).
+ *
+ * @return object|null Decoded reply with `result === 0`, or null when every attempt failed.
+ */
+function wp2pcl_pcloud_api_get( string $url, string $what, int $attempts = 3 ): ?object {
+	$attempts = max( 1, intval( apply_filters( 'pcloud_api_get_attempts', $attempts ) ) );
+	// Metadata calls answer in well under a second; 20 s each keeps three attempts plus the
+	// pauses (~64 s) inside a 120-s php-fpm request even when every one of them hangs.
+	// An explicit `timeout` wins over the 60-s `http_request_timeout` filter.
+	for ( $try = 1; $try <= $attempts; $try++ ) {
+		$response = wp_remote_get( $url, array( 'timeout' => 20 ) );
+		if ( is_wp_error( $response ) ) {
+			$err = $response->get_error_message();
+		} else {
+			$r = json_decode( (string) wp_remote_retrieve_body( $response ) );
+			if ( is_object( $r ) && property_exists( $r, 'result' ) && 0 === intval( $r->result ) ) {
+				return $r;
+			}
+			$err = is_object( $r ) && property_exists( $r, 'error' ) ? 'pCloud: ' . $r->error . ' (' . intval( $r->result ?? -1 ) . ')' : 'HTTP ' . intval( wp_remote_retrieve_response_code( $response ) ) . ', unreadable reply';
+			// A definite API answer (bad file id, expired token) does not get better by retrying.
+			if ( is_object( $r ) && property_exists( $r, 'result' ) && 0 !== intval( $r->result ) ) {
+				wp2pclouddebugger::log( $what . ' - ' . $err );
+				return null;
+			}
+		}
+		wp2pclouddebugger::log( $what . ' - attempt ' . $try . '/' . $attempts . ' failed: ' . $err . ( $try < $attempts ? '; retrying' : '' ) );
+		if ( $try < $attempts ) {
+			sleep( 2 );
+		}
+	}
+	return null;
 }
 
 /**
@@ -352,6 +414,164 @@ function wp2pcl_ajax_process_request_inner(): void {
 		$result['exclude_files']  = $patterns;
 		$result['exclude_tables'] = $tables;
 
+	} elseif ( 'set_extras' === $m ) {
+
+		// v2.0.12: retention + email notification settings. Auto-saved on change, like the
+		// exclusions block.
+		if ( ! isset( $_POST['wp2pcl_nonce'] ) || ! wp_verify_nonce( sanitize_key( $_POST['wp2pcl_nonce'] ) ) ) {
+			$result['status']   = 15;
+			$result['msg']      = '<p>Failed to validate the request!</p>';
+			$result['sitename'] = $sitename;
+
+			echo wp_json_encode( $result );
+
+			return;
+		}
+
+		// Checkboxes only arrive when ticked.
+		$retention_enabled = ( isset( $_POST['wp2pcl_retention_enabled'] ) && '1' === sanitize_text_field( wp_unslash( $_POST['wp2pcl_retention_enabled'] ) ) ) ? '1' : '0';
+		$notify_on_fail    = ( isset( $_POST['wp2pcl_notify_on_fail'] ) && '1' === sanitize_text_field( wp_unslash( $_POST['wp2pcl_notify_on_fail'] ) ) ) ? '1' : '0';
+		$notify_on_success = ( isset( $_POST['wp2pcl_notify_on_success'] ) && '1' === sanitize_text_field( wp_unslash( $_POST['wp2pcl_notify_on_success'] ) ) ) ? '1' : '0';
+
+		$retention_keep = isset( $_POST['wp2pcl_retention_keep'] ) ? intval( sanitize_text_field( wp_unslash( $_POST['wp2pcl_retention_keep'] ) ) ) : 10;
+		$retention_keep = max( 2, min( 999, $retention_keep ) ); // Never fewer than two backups on pCloud.
+
+		// sanitize_email() strips an invalid address down to '', so judge validity on the raw input.
+		$notify_email_raw = isset( $_POST['wp2pcl_notify_email'] ) ? trim( sanitize_text_field( wp_unslash( $_POST['wp2pcl_notify_email'] ) ) ) : '';
+		$notify_email     = sanitize_email( $notify_email_raw );
+		$email_invalid    = false;
+		if ( '' !== $notify_email_raw && ( '' === $notify_email || ! is_email( $notify_email ) ) ) {
+			$notify_email  = '';
+			$email_invalid = true;
+		}
+
+		wp2pcloudfuncs::set_stored_val( PCLOUD_RETENTION_ENABLED, $retention_enabled );
+		wp2pcloudfuncs::set_stored_val( PCLOUD_RETENTION_KEEP, $retention_keep );
+		wp2pcloudfuncs::set_stored_val( PCLOUD_NOTIFY_EMAIL, $notify_email );
+		wp2pcloudfuncs::set_stored_val( PCLOUD_NOTIFY_ON_FAIL, $notify_on_fail );
+		wp2pcloudfuncs::set_stored_val( PCLOUD_NOTIFY_ON_SUCCESS, $notify_on_success );
+
+		wp2pclouddebugger::log( 'set_extras() - retention=' . $retention_enabled . ' keep=' . $retention_keep . ' notify_fail=' . $notify_on_fail . ' notify_success=' . $notify_on_success . ' email=' . ( '' !== $notify_email ? 'custom' : 'admin' ) );
+
+		$result['status']            = 0;
+		$result['retention_enabled'] = $retention_enabled;
+		$result['retention_keep']    = $retention_keep;
+		$result['notify_email']      = $notify_email;
+		$result['notify_on_fail']    = $notify_on_fail;
+		$result['notify_on_success'] = $notify_on_success;
+		$result['email_invalid']     = $email_invalid;
+
+	} elseif ( 'get_download_link' === $m ) {
+
+		// v2.0.12: direct download links for one backup. Up to 2.0.11 the Download button was
+		// a hard-coded my.pcloud.com "#folder=…" deep link: the fragment is lost across the
+		// pCloud login redirect, so a browser that was not already logged in landed on
+		// "Explore", and EU accounts were sent to the US web app. Links expire, so they are
+		// fetched on click. A backup folder yields one forced-download link per archive
+		// (`files`); pCloud's getziplink is not available to OAuth tokens ("Log in required",
+		// verified 2026-11-04), so there is no single-ZIP-of-the-folder option.
+		if ( ! isset( $_GET['wp2pcl_nonce'] ) || ! wp_verify_nonce( sanitize_key( $_GET['wp2pcl_nonce'] ) ) ) {
+			$result['status']   = 15;
+			$result['msg']      = '<p>Failed to validate the request!</p>';
+			$result['sitename'] = $sitename;
+
+			echo wp_json_encode( $result );
+
+			return;
+		}
+
+		$folder_id = isset( $_GET['folder_id'] ) ? intval( sanitize_text_field( wp_unslash( $_GET['folder_id'] ) ) ) : 0;
+		$file_id   = isset( $_GET['file_id'] ) ? intval( sanitize_text_field( wp_unslash( $_GET['file_id'] ) ) ) : 0;
+
+		$authkey = wp2pcloudfuncs::get_stored_val( PCLOUD_AUTH_KEY );
+		$apiep   = 'https://' . wp2pcloudfuncs::get_api_ep_hostname();
+		$web_app = ( 2 === intval( wp2pcloudfuncs::get_stored_val( PCLOUD_API_LOCATIONID, '1' ) ) ) ? 'https://e.pcloud.com/' : 'https://my.pcloud.com/';
+
+		if ( $folder_id > 0 ) {
+
+			$result['web_url'] = $web_app . '#page=filemanager&folder=' . $folder_id;
+			$result['status']  = 66;
+			$result['msg']     = '<p>Could not prepare the download links.</p>';
+			$result['files']   = array();
+
+			$response = wp_remote_get( $apiep . '/listfolder?folderid=' . $folder_id . '&access_token=' . $authkey );
+			if ( is_array( $response ) && ! is_wp_error( $response ) ) {
+				$l = json_decode( wp_remote_retrieve_body( $response ) );
+				if ( is_object( $l ) && property_exists( $l, 'result' ) && 0 === intval( $l->result )
+					&& property_exists( $l, 'metadata' ) && property_exists( $l->metadata, 'contents' ) && is_array( $l->metadata->contents ) ) {
+					foreach ( $l->metadata->contents as $item ) {
+						if ( ! is_object( $item ) || ! empty( $item->isfolder ) || ! isset( $item->name, $item->fileid ) ) {
+							continue;
+						}
+						if ( 'backup.sql.zip' !== $item->name && ! preg_match( '/^\d{3}_archive\.zip$/', (string) $item->name ) ) {
+							continue;
+						}
+						$link = wp_remote_get( $apiep . '/getfilelink?fileid=' . intval( $item->fileid ) . '&forcedownload=1&access_token=' . $authkey );
+						if ( is_array( $link ) && ! is_wp_error( $link ) ) {
+							$r = json_decode( wp_remote_retrieve_body( $link ) );
+							if ( is_object( $r ) && property_exists( $r, 'result' ) && 0 === intval( $r->result )
+								&& property_exists( $r, 'hosts' ) && is_array( $r->hosts ) && ! empty( $r->hosts )
+								&& property_exists( $r, 'path' ) ) {
+								$result['files'][] = array(
+									'name' => (string) $item->name,
+									'size' => isset( $item->size ) ? intval( $item->size ) : 0,
+									'url'  => 'https://' . reset( $r->hosts ) . $r->path,
+								);
+							}
+						}
+					}
+					if ( ! empty( $result['files'] ) ) {
+						usort( $result['files'], static function ( array $a, array $b ): int {
+							return strcmp( $a['name'], $b['name'] );
+						} );
+						$result['status'] = 0;
+						unset( $result['msg'] );
+					}
+				} else {
+					wp2pclouddebugger::log( 'get_download_link() - listfolder refused: ' . substr( (string) wp_remote_retrieve_body( $response ), 0, 200 ) );
+				}
+			} else {
+				wp2pclouddebugger::log( 'get_download_link() - transport error: ' . ( is_wp_error( $response ) ? $response->get_error_message() : 'no response' ) );
+			}
+
+			$result['sitename'] = $sitename;
+
+			echo wp_json_encode( $result );
+
+			return;
+
+		} elseif ( $file_id > 0 ) {
+			$url = $apiep . '/getfilelink?fileid=' . $file_id . '&forcedownload=1&access_token=' . $authkey;
+
+			$result['web_url'] = $web_app . '#page=filemanager&file=' . $file_id;
+		} else {
+			$result['status'] = 80;
+			$result['msg']    = '<p>File/Folder ID not provided!</p>';
+
+			echo wp_json_encode( $result );
+
+			return;
+		}
+
+		$result['status'] = 66;
+		$result['msg']    = '<p>Could not prepare the download link.</p>';
+
+		$response = wp_remote_get( $url );
+		if ( is_array( $response ) && ! is_wp_error( $response ) ) {
+			$r = json_decode( wp_remote_retrieve_body( $response ) );
+			if ( is_object( $r ) && property_exists( $r, 'result' ) && 0 === intval( $r->result )
+				&& property_exists( $r, 'hosts' ) && is_array( $r->hosts ) && ! empty( $r->hosts )
+				&& property_exists( $r, 'path' ) ) {
+				$result['status'] = 0;
+				$result['url']    = 'https://' . reset( $r->hosts ) . $r->path;
+				unset( $result['msg'] );
+			} elseif ( is_object( $r ) && property_exists( $r, 'error' ) ) {
+				wp2pclouddebugger::log( 'get_download_link() - pCloud refused: ' . wp_json_encode( $r ) );
+			}
+		} else {
+			wp2pclouddebugger::log( 'get_download_link() - transport error: ' . ( is_wp_error( $response ) ? $response->get_error_message() : 'no response' ) );
+		}
+
 	} elseif ( 'list_dir' === $m ) {
 
 		if ( ! isset( $_GET['wp2pcl_nonce'] ) || ! wp_verify_nonce( sanitize_key( $_GET['wp2pcl_nonce'] ) ) ) {
@@ -466,15 +686,44 @@ function wp2pcl_ajax_process_request_inner(): void {
 
 		$authkey  = wp2pcloudfuncs::get_stored_val( PCLOUD_AUTH_KEY );
 		$apiep    = 'https://' . wp2pcloudfuncs::get_api_ep_hostname();
-		$url      = $apiep . '/listfolder?path=/' . PCLOUD_BACKUP_DIR . '&access_token=' . $authkey;
+		// recursive=1 (v2.0.12): the reply also carries each backup folder's files, so the
+		// list can show a size per backup and whether it holds a database dump. The nested
+		// file lists are summarised and dropped before the reply goes to the browser.
+		$url      = $apiep . '/listfolder?path=/' . PCLOUD_BACKUP_DIR . '&recursive=1&access_token=' . $authkey;
 		$response = wp_remote_get( $url );
 		if ( is_array( $response ) && ! is_wp_error( $response ) ) {
 			$response_body_list = json_decode( $response['body'] );
 			if ( is_object( $response_body_list ) && property_exists( $response_body_list, 'result' ) ) {
 				$resp_result = intval( $response_body_list->result );
 				if ( ( 0 === $resp_result ) && property_exists( $response_body_list, 'metadata' ) && property_exists( $response_body_list->metadata, 'contents' ) ) {
+					$contents = is_array( $response_body_list->metadata->contents ) ? $response_body_list->metadata->contents : array();
+					foreach ( $contents as $item ) {
+						if ( ! is_object( $item ) || empty( $item->isfolder ) ) {
+							continue;
+						}
+						$sum       = 0;
+						$has_db    = false;
+						$has_files = false;
+						if ( property_exists( $item, 'contents' ) && is_array( $item->contents ) ) {
+							foreach ( $item->contents as $child ) {
+								if ( ! is_object( $child ) || ! empty( $child->isfolder ) || ! isset( $child->name ) ) {
+									continue;
+								}
+								$sum += isset( $child->size ) ? intval( $child->size ) : 0;
+								if ( 'backup.sql.zip' === $child->name ) {
+									$has_db = true;
+								} elseif ( preg_match( '/^\d{3}_archive\.zip$/', (string) $child->name ) ) {
+									$has_files = true;
+								}
+							}
+							unset( $item->contents );
+						}
+						$item->size      = $sum;
+						$item->has_db    = $has_db;
+						$item->has_files = $has_files;
+					}
 					$result['folderid'] = $response_body_list->metadata->folderid;
-					$result['contents'] = $response_body_list->metadata->contents;
+					$result['contents'] = $contents;
 				} else {
 					pcl_verify_directory_structure();
 				}
@@ -537,12 +786,28 @@ function wp2pcl_ajax_process_request_inner(): void {
 			return;
 		}
 
+		// v2.0.12: what to restore. Both default to "yes" so an older page / a direct call
+		// behaves exactly as before. "Database only" never downloads the site archives.
+		$restore_files = ! isset( $_POST['restore_files'] ) || '0' !== sanitize_text_field( wp_unslash( $_POST['restore_files'] ) );
+		$restore_db    = ! isset( $_POST['restore_db'] ) || '0' !== sanitize_text_field( wp_unslash( $_POST['restore_db'] ) );
+
+		if ( ! $restore_files && ! $restore_db ) {
+			$result['status']   = 76;
+			$result['msg']      = '<p>Nothing selected to restore.</p>';
+			$result['sitename'] = $sitename;
+
+			echo wp_json_encode( $result );
+
+			return;
+		}
+
 		wp2pcloudfuncs::set_execution_limits();
 
 		wp2pcloudfuncs::set_stored_val( PCLOUD_HAS_ACTIVITY, '1' );
 
 		wp2pcloudlogger::generate_new( "<span class='pcl_transl' data-i10nk='start_restore_at'>Start restore at</span> " . gmdate( 'Y-m-d H:i:s' ) );
 		wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='prep_dwl_file_wait'>Preparing Download file request, please wait...</span>" );
+		wp2pclouddebugger::log( 'restore_archive() - files=' . ( $restore_files ? 'yes' : 'no' ) . ' database=' . ( $restore_db ? 'yes' : 'no' ) );
 
 		$file_id   = isset( $_POST['file_id'] ) ? intval( sanitize_text_field( wp_unslash( $_POST['file_id'] ) ) ) : 0;
 		$folder_id = isset( $_POST['folder_id'] ) ? intval( sanitize_text_field( wp_unslash( $_POST['folder_id'] ) ) ) : 0;
@@ -563,76 +828,96 @@ function wp2pcl_ajax_process_request_inner(): void {
 
 			if ( $folder_id > 0 ) {
 
-				$url      = $apiep . '/listfolder?folderid=' . $folder_id . '&access_token=' . $authkey;
-				$response = wp_remote_get( $url );
-				if ( is_array( $response ) && ! is_wp_error( $response ) ) {
-					$response_body_list = json_decode( $response['body'] );
-					if ( is_object( $response_body_list ) && property_exists( $response_body_list, 'result' ) ) {
-						$resp_result = intval( $response_body_list->result );
-						if ( 0 === $resp_result && property_exists( $response_body_list, 'metadata' ) && property_exists( $response_body_list->metadata, 'contents' ) ) {
-							foreach ( $response_body_list->metadata->contents as $item ) {
-								if ( property_exists( $item, 'name' ) && property_exists( $item, 'fileid' ) ) {
-									if ( 'backup.sql.zip' === $item->name || preg_match( '/^\d{3}_archive\.zip$/', $item->name ) ) {
+				// v2.0.12: every API call is retried and a file whose download link cannot be
+				// obtained aborts the restore instead of being silently left out of it.
+				$link_failed = '';
 
-										$url = $apiep . '/getfilelink?fileid=' . $item->fileid . '&access_token=' . $authkey;
+				$url                = $apiep . '/listfolder?folderid=' . $folder_id . '&access_token=' . $authkey;
+				$response_body_list = wp2pcl_pcloud_api_get( $url, 'restore_archive() listfolder ' . $folder_id );
+				if ( is_object( $response_body_list ) && property_exists( $response_body_list, 'metadata' ) && property_exists( $response_body_list->metadata, 'contents' ) ) {
+					foreach ( $response_body_list->metadata->contents as $item ) {
+						if ( property_exists( $item, 'name' ) && property_exists( $item, 'fileid' ) ) {
+							$is_db_dump   = ( 'backup.sql.zip' === $item->name );
+							$is_site_file = (bool) preg_match( '/^\d{3}_archive\.zip$/', $item->name );
+							if ( ( $is_db_dump && $restore_db ) || ( $is_site_file && $restore_files ) ) {
 
-										$response = wp_remote_get( $url );
-										if ( is_array( $response ) && ! is_wp_error( $response ) ) {
-											$r = json_decode( $response['body'] );
-											if ( is_object( $r ) && property_exists( $r, 'result' ) && 0 === intval( $r->result )
-												&& property_exists( $r, 'hosts' ) && is_array( $r->hosts ) && ! empty( $r->hosts )
-												&& property_exists( $r, 'path' ) ) {
-												$url         = 'https://' . reset( $r->hosts ) . $r->path;
-												$archives[]  = array(
-													'fileid' => $item->fileid,
-													'name' => $item->name,
-													'size' => $item->size,
-													'dwlurl' => $url,
-												);
-												$total_size += $item->size;
-											}
-										}
-									}
+								$url = $apiep . '/getfilelink?fileid=' . $item->fileid . '&access_token=' . $authkey;
+								$r   = wp2pcl_pcloud_api_get( $url, 'restore_archive() getfilelink ' . $item->name );
+								if ( is_object( $r ) && property_exists( $r, 'hosts' ) && is_array( $r->hosts ) && ! empty( $r->hosts )
+									&& property_exists( $r, 'path' ) ) {
+									$url         = 'https://' . reset( $r->hosts ) . $r->path;
+									$archives[]  = array(
+										'fileid' => $item->fileid,
+										'name' => $item->name,
+										'size' => $item->size,
+										'dwlurl' => $url,
+									);
+									$total_size += $item->size;
+								} else {
+									$link_failed = (string) $item->name;
+									break;
 								}
 							}
 						}
 					}
 				}
+
+				if ( '' !== $link_failed ) {
+					$result['status']   = 77;
+					$result['msg']      = '<p>Could not get a download link for ' . esc_html( $link_failed ) . '; the restore was not started. Please try again.</p>';
+					$result['sitename'] = $sitename;
+
+					wp2pcloudlogger::info( "<span style='color: red' class='pcl_transl' data-i10nk='failed_get_download_link'>ERROR: Could not get a download link for a backup file, the restore was not started. Please try again.</span> [" . esc_html( $link_failed ) . ']' );
+					wp2pclouddebugger::log( 'restore_archive() - no download link for ' . $link_failed . '; restore not started' );
+					wp2pcloudfuncs::set_stored_val( PCLOUD_HAS_ACTIVITY, '0' );
+
+					echo wp_json_encode( $result );
+
+					return;
+				}
 			} else {
-				$url      = $apiep . '/getfilelink?fileid=' . $file_id . '&access_token=' . $authkey;
-				$response = wp_remote_get( $url );
-				if ( is_array( $response ) && ! is_wp_error( $response ) ) {
-					$r = json_decode( $response['body'] );
-					if ( is_object( $r ) && property_exists( $r, 'result' ) && 0 === intval( $r->result )
-						&& property_exists( $r, 'hosts' ) && is_array( $r->hosts ) && ! empty( $r->hosts )
-						&& property_exists( $r, 'path' ) && property_exists( $r, 'size' ) ) {
-						$url        = 'https://' . reset( $r->hosts ) . $r->path;
-						$archives[] = array(
-							'fileid' => $file_id,
-							'name'   => 'restore_' . time() . '.zip',
-							'size'   => $r->size,
-							'dwlurl' => $url,
-						);
-						$total_size = $r->size;
-					}
+				$url = $apiep . '/getfilelink?fileid=' . $file_id . '&access_token=' . $authkey;
+				$r   = wp2pcl_pcloud_api_get( $url, 'restore_archive() getfilelink ' . $file_id );
+				if ( is_object( $r ) && property_exists( $r, 'hosts' ) && is_array( $r->hosts ) && ! empty( $r->hosts )
+					&& property_exists( $r, 'path' ) && property_exists( $r, 'size' ) ) {
+					$url        = 'https://' . reset( $r->hosts ) . $r->path;
+					$archives[] = array(
+						'fileid' => $file_id,
+						'name'   => 'restore_' . time() . '.zip',
+						'size'   => $r->size,
+						'dwlurl' => $url,
+					);
+					$total_size = $r->size;
 				}
 			}
 
 			if ( count( $archives ) < 1 ) {
-				$result['status'] = 75;
-				$result['msg']    = '<p>Failed to get backup file!</p>';
+				// Up to 2.0.11 this still wrote a download operation with an empty archive list,
+				// which the processor then had to notice and reset (audit H9).
+				$result['status']   = 75;
+				$result['msg']      = '<p>Failed to get backup file!</p>';
+				$result['sitename'] = $sitename;
+
+				wp2pcloudlogger::info( "<span style='color: red' class='pcl_transl' data-i10nk='failed_no_archive_file_to_download'>ERROR: No Archive to download!</span>" );
+				wp2pcloudfuncs::set_stored_val( PCLOUD_HAS_ACTIVITY, '0' );
+
+				echo wp_json_encode( $result );
+
+				return;
 			}
 
 			$op_data = array(
-				'operation'   => 'download',
-				'state'       => 'init',
-				'mode'        => 'manual',
-				'archive_num' => 0,
-				'archives'    => wp_json_encode( $archives ),
-				'offset'      => 0,
-				'downloaded'  => 0,
-				'total_size'  => $total_size,
-				'failures'    => 0,
+				'operation'     => 'download',
+				'state'         => 'init',
+				'mode'          => 'manual',
+				'archive_num'   => 0,
+				'archives'      => wp_json_encode( $archives ),
+				'offset'        => 0,
+				'downloaded'    => 0,
+				'total_size'    => $total_size,
+				'failures'      => 0,
+				'restore_files' => $restore_files ? '1' : '0',
+				'restore_db'    => $restore_db ? '1' : '0',
 			);
 
 			wp2pcloudfuncs::set_operation( $op_data );
@@ -904,7 +1189,77 @@ function wp2pcl_zip_is_stalled( array $operation ): bool {
 	wp2pcloudfuncs::set_operation();
 	wp2pcloudfuncs::set_stored_val( PCLOUD_HAS_ACTIVITY, '0' );
 
+	WP2PcloudNotifier::backup_failed( 'The server ended the process while the archives were being created (no progress for ' . $silent_for . 's; PHP runs as "' . $sapi . '").' );
+
 	return true;
+}
+
+
+/**
+ * Everything that happens once the last archive has been saved on pCloud.
+ *
+ * v2.0.12: pulled out of the two completion branches of wp2pcl_event_processor() so the
+ * retention rule and the "backup completed" email have one home. Order matters: the state is
+ * reset FIRST, exactly as before; retention and email run after that and can neither undo
+ * the completion nor leave the operation in a non-idle state, whatever goes wrong in them.
+ *
+ * @param array $operation    The operation row as it was when the last file finished.
+ * @param array $upload_files Names of the archives that were uploaded (tmp/ basenames).
+ *
+ * @return void
+ */
+function wp2pcl_backup_completed( array $operation, array $upload_files ): void {
+
+	global $plugin_path_base;
+
+	$mode = ( isset( $operation['mode'] ) && 'auto' === $operation['mode'] ) ? 'auto' : 'manual';
+
+	// Sizes are only knowable while the archives still exist locally.
+	$total_bytes = 0;
+	$names       = array();
+	foreach ( $upload_files as $file ) {
+		$base    = basename( (string) $file );
+		$names[] = $base;
+		$local   = rtrim( $plugin_path_base, '/' ) . '/tmp/' . $base;
+		if ( is_file( $local ) ) {
+			$total_bytes += (int) filesize( $local );
+		}
+	}
+
+	wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='upload_completed'>Upload completed!</span>" );
+	wp2pclouddebugger::log( 'UPLOAD COMPLETED, scheduler should be OFF!' );
+
+	$file_op = new wp2pcloudfilebackup( $plugin_path_base );
+	$file_op->clear_all_tmp_files();
+
+	WP2PcloudRatingPrompt::record_successful_backup();
+
+	if ( 'auto' === $mode ) {
+		wp2pcloudfuncs::set_stored_val( PCLOUD_LAST_BACKUPDT, time() );
+	}
+
+	wp2pcloudfuncs::set_operation();
+
+	// ---- The backup is complete and idle from here on. Nothing below may change that. ----
+
+	$pruned = array();
+	if ( '1' === (string) wp2pcloudfuncs::get_stored_val( PCLOUD_RETENTION_ENABLED, '0' ) ) {
+		try {
+			$keep   = intval( wp2pcloudfuncs::get_stored_val( PCLOUD_RETENTION_KEEP, '10' ) );
+			$pruned = $file_op->prune_old_backups( $keep, intval( $operation['folder_id'] ?? 0 ) );
+			if ( ! empty( $pruned ) ) {
+				wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='old_backups_removed'>Old backups removed:</span> " . esc_html( implode( ', ', $pruned ) ) );
+			}
+		} catch ( Throwable $e ) {
+			wp2pclouddebugger::log( 'retention: ' . $e->getMessage() );
+		}
+	}
+
+	try {
+		WP2PcloudNotifier::backup_succeeded( $mode, $names, $total_bytes, $pruned );
+	} catch ( Throwable $e ) {
+		wp2pclouddebugger::log( 'notifier: ' . $e->getMessage() );
+	}
 }
 
 
@@ -1067,6 +1422,8 @@ function wp2pcl_event_processor(): array {
 					if ( isset( $operation['mode'] ) && 'auto' === $operation['mode'] ) {
 						wp2pcloudfuncs::set_stored_val( PCLOUD_LAST_BACKUPDT, time() - 5 );
 					}
+
+					WP2PcloudNotifier::backup_failed( 'Too many failures (' . $operation['failures'] . ') while the archives were being prepared.' );
 				}
 			} elseif ( 'upload' === $operation['operation'] && 'uploading_chunks' === $operation['state'] ) {
 
@@ -1093,24 +1450,13 @@ function wp2pcl_event_processor(): array {
 
 					wp2pcloudfuncs::set_operation();
 
+					WP2PcloudNotifier::backup_failed( 'No archive files were found to upload.' );
+
 				} else {
 
 					if ( ! isset( $upload_files[ $current_file ] ) ) {
 
-						$operation['current_file'] = -1;
-						wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='upload_completed'>Upload completed!</span>" );
-						wp2pclouddebugger::log( 'UPLOAD COMPLETED, scheduler should be OFF!' );
-
-						$file_op = new wp2pcloudfilebackup( $plugin_path_base );
-						$file_op->clear_all_tmp_files();
-
-						WP2PcloudRatingPrompt::record_successful_backup();
-
-						if ( isset( $operation['mode'] ) && 'auto' === $operation['mode'] ) {
-							wp2pcloudfuncs::set_stored_val( PCLOUD_LAST_BACKUPDT, time() );
-						}
-
-						wp2pcloudfuncs::set_operation();
+						wp2pcl_backup_completed( $operation, $upload_files );
 
 					} else {
 
@@ -1170,6 +1516,17 @@ function wp2pcl_event_processor(): array {
 										$operation['offset']    = 0;
 										$offset                 = 0;
 										$newoffset              = 0;
+										// The failure streak belonged to the old session; the new one starts
+										// clean (the <= check below makes this tick count as its first). A
+										// site that keeps losing sessions still gives up: after
+										// `pcloud_upload_max_session_restarts` restarts the max-failures guard fires.
+										$operation['failures']         = 0;
+										$operation['session_restarts'] = intval( $operation['session_restarts'] ?? 0 ) + 1;
+										$max_restarts                  = max( 1, intval( apply_filters( 'pcloud_upload_max_session_restarts', 10 ) ) );
+										if ( $operation['session_restarts'] > $max_restarts ) {
+											wp2pclouddebugger::log( 'event_processor() - ' . $operation['session_restarts'] . ' upload session restarts for file ' . $current_file . '; giving up' );
+											$operation['failures'] = intval( wp2pcloudfuncs::get_stored_val( PCLOUD_MAX_NUM_FAILURES_NAME ) );
+										}
 										wp2pclouddebugger::log( 'event_processor() - restarting file ' . $current_file . ' on new upload session ' . $operation['upload_id'] );
 										wp2pcloudlogger::info( 'Restarting upload of ' . esc_html( basename( $selected_file ) ) . ' on a new pCloud upload session.' );
 									} catch ( Exception $create_e ) {
@@ -1251,6 +1608,8 @@ function wp2pcl_event_processor(): array {
 
 								wp2pclouddebugger::log( 'UPLOAD COMPLETED, scheduler should be OFF!' );
 							}
+
+							WP2PcloudNotifier::backup_failed( 'Too many failed upload attempts (' . $operation['failures'] . ') while uploading ' . basename( (string) $selected_file ) . '.' );
 						} else {
 
 							if ( $newoffset >= $size ) {
@@ -1278,6 +1637,7 @@ function wp2pcl_event_processor(): array {
 											wp2pcloudfuncs::set_stored_val( PCLOUD_LAST_BACKUPDT, time() );
 										}
 										wp2pcloudfuncs::set_operation();
+										WP2PcloudNotifier::backup_failed( 'pCloud did not open an upload session for the next archive: ' . $e->getMessage() );
 										return array(
 											'operation' => wp2pcloudfuncs::get_operation(),
 											'result'    => array( 'status' => 1, 'message' => $e->getMessage() ),
@@ -1287,25 +1647,14 @@ function wp2pcl_event_processor(): array {
 									$operation['current_file'] = $new_file_index;
 									$operation['upload_id']    = $upload->uploadid;
 									$operation['failures']     = 0;
+									unset( $operation['session_restarts'] ); // Per-file budget.
 									$operation['offset']       = 0;
 
 									wp2pcloudfuncs::set_operation( $operation );
 
 								} else {
 
-									wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='upload_completed'>Upload completed!</span>" );
-									wp2pclouddebugger::log( 'UPLOAD COMPLETED, scheduler should be OFF!' );
-
-									$file_op = new wp2pcloudfilebackup( $plugin_path_base );
-									$file_op->clear_all_tmp_files();
-
-									WP2PcloudRatingPrompt::record_successful_backup();
-
-									if ( isset( $operation['mode'] ) && 'auto' === $operation['mode'] ) {
-										wp2pcloudfuncs::set_stored_val( PCLOUD_LAST_BACKUPDT, time() );
-									}
-
-									wp2pcloudfuncs::set_operation();
+									wp2pcl_backup_completed( $operation, $upload_files );
 								}
 							}
 						}
@@ -1331,7 +1680,14 @@ function wp2pcl_event_processor(): array {
 					}
 				}
 
-				$operation['state'] = 'restoredb';
+				// v2.0.12: "files only" restores skip the database step entirely. A missing
+				// key (restore started on an older version) keeps the old behaviour.
+				if ( '0' === (string) ( $operation['restore_db'] ?? '1' ) ) {
+					wp2pclouddebugger::log( 'restore: database step skipped (files only)' );
+					$operation['state'] = 'cleanup';
+				} else {
+					$operation['state'] = 'restoredb';
+				}
 				wp2pcloudfuncs::set_operation( $operation );
 
 			} elseif ( 'download' === $operation['operation'] && 'restoredb' === $operation['state'] ) {
@@ -1491,10 +1847,12 @@ function wp2pcl_perform_manual_backup(): void {
 			} else {
 				wp2pclouddebugger::log( 'Database backup - failed!' );
 				wp2pcloudlogger::info( "<span style='color: red' class='pcl_transl' data-i10nk='failed_to_backup_db'>Database backup - failed!</span>" );
+				WP2PcloudNotifier::backup_failed( 'The database dump failed; the backup continued with the site files only.' );
 			}
 		} catch ( Exception $db_ex ) {
 			wp2pclouddebugger::log( 'Database backup constructor failed: ' . $db_ex->getMessage() );
 			wp2pcloudlogger::info( "<span style='color: red' class='pcl_transl' data-i10nk='failed_to_backup_db'>Database backup - failed!</span> " . esc_html( $db_ex->getMessage() ) );
+			WP2PcloudNotifier::backup_failed( 'The database dump failed (' . $db_ex->getMessage() . '); the backup continued with the site files only.' );
 			// File backup will proceed without a DB snapshot.
 		}
 	}
@@ -1537,15 +1895,29 @@ function wp2pcl_perform_auto_backup(): void {
 				} else {
 					wp2pclouddebugger::log( 'Database backup - failed!' );
 					wp2pcloudlogger::info( "<span style='color: red' class='pcl_transl' data-i10nk='failed_to_backup_db'>Database backup - failed!</span>" );
+					WP2PcloudNotifier::backup_failed( 'The database dump failed; the scheduled backup continued with the site files only.' );
 				}
 			} catch ( Exception $db_ex ) {
 				wp2pclouddebugger::log( 'Database backup constructor failed: ' . $db_ex->getMessage() );
 				wp2pcloudlogger::info( "<span style='color: red' class='pcl_transl' data-i10nk='failed_to_backup_db'>Database backup - failed!</span> " . esc_html( $db_ex->getMessage() ) );
+				WP2PcloudNotifier::backup_failed( 'The database dump failed (' . $db_ex->getMessage() . '); the scheduled backup continued with the site files only.' );
 				// File backup will proceed without a DB snapshot.
 			}
 		}
 
-		$f->start( 'auto' );
+		try {
+			$f->start( 'auto' );
+		} catch ( \Pcloud\Classes\WP2PcloudBackupException $e ) {
+			// v2.0.12: up to 2.0.11 this escaped the cron worker as an uncaught exception. The
+			// thrower has already reset the operation; mark the attempt so the scheduler does
+			// not re-zip the whole site on the very next 2-minute tick, and tell the owner.
+			wp2pclouddebugger::log( 'cron: backup exception caught: ' . $e->getMessage() );
+			wp2pcloudfuncs::set_operation();
+			wp2pcloudfuncs::set_stored_val( PCLOUD_LAST_BACKUPDT, time() );
+			wp2pcloudfuncs::set_stored_val( PCLOUD_HAS_ACTIVITY, '0' );
+			WP2PcloudNotifier::backup_failed( $e->getMessage() );
+			return;
+		}
 
 		wp2pcloudfuncs::set_stored_val( PCLOUD_HAS_ACTIVITY, '1' );
 
@@ -1876,6 +2248,11 @@ function wp2pcl_install(): void {
 	wp2pcloudfuncs::get_stored_val( PCLOUD_SCHDATA_INCLUDE_MYSQL, '1' );
 	wp2pcloudfuncs::get_stored_val( PCLOUD_EXCLUDE_FILES, '' );
 	wp2pcloudfuncs::get_stored_val( PCLOUD_EXCLUDE_TABLES, '' );
+	wp2pcloudfuncs::get_stored_val( PCLOUD_RETENTION_ENABLED, '0' );
+	wp2pcloudfuncs::get_stored_val( PCLOUD_RETENTION_KEEP, '10' );
+	wp2pcloudfuncs::get_stored_val( PCLOUD_NOTIFY_EMAIL, '' );
+	wp2pcloudfuncs::get_stored_val( PCLOUD_NOTIFY_ON_FAIL, '0' );
+	wp2pcloudfuncs::get_stored_val( PCLOUD_NOTIFY_ON_SUCCESS, '0' );
 	wp2pcloudfuncs::get_stored_val( PCLOUD_OPERATION );
 	wp2pcloudfuncs::get_stored_val( PCLOUD_HAS_ACTIVITY, '0' );
 	wp2pcloudfuncs::get_stored_val( PCLOUD_LOG );
@@ -1932,6 +2309,12 @@ function wp2pcl_uninstall(): void {
 	delete_option( PCLOUD_SCHDATA_INCLUDE_MYSQL );
 	delete_option( PCLOUD_EXCLUDE_FILES );
 	delete_option( PCLOUD_EXCLUDE_TABLES );
+	delete_option( PCLOUD_RETENTION_ENABLED );
+	delete_option( PCLOUD_RETENTION_KEEP );
+	delete_option( PCLOUD_NOTIFY_EMAIL );
+	delete_option( PCLOUD_NOTIFY_ON_FAIL );
+	delete_option( PCLOUD_NOTIFY_ON_SUCCESS );
+	delete_transient( 'wp2pcl_notify_fail_sent' );
 	delete_option( PCLOUD_OPERATION );
 	delete_option( PCLOUD_HAS_ACTIVITY );
 	delete_option( PCLOUD_LOG );

@@ -195,6 +195,9 @@ class WP2PcloudFileRestore {
 		if ( ! is_file( $sql ) ) {
 			$sql = rtrim( ABSPATH, '/' ) . '/backup.sql';
 			if ( ! is_file( $sql ) ) {
+				// v2.0.12: say so where the admin can see it; before this the restore ended with
+				// "Backup - restored!" while the database had not been touched.
+				wp2pcloudlogger::info( "<span style='color: red' class='pcl_transl' data-i10nk='db_dump_not_found'>Database NOT restored: backup.sql was not found in the downloaded archives.</span>" );
 				wp2pclouddebugger::log( 'restore->restore_db() - Failed to restore Database, backup.sql not found in the archive!' );
 				return;
 			}
@@ -270,6 +273,16 @@ class WP2PcloudFileRestore {
 					$stmt = trim( $stmt );
 					if ( '' === $stmt || ';' === $stmt ) {
 						return;
+					}
+					// v2.0.12: replay rows with REPLACE. The replay runs while the site keeps
+					// serving requests (the progress poll itself, cron, visitors), and WordPress
+					// core and other plugins write to the freshly recreated tables during those
+					// requests — transients, update checks, a plugin's own options. With INSERT
+					// the backup's row then failed with "Duplicate entry" and the concurrent
+					// write won; with REPLACE the backup's row wins. Seen on every restore (nine
+					// duplicate transient rows on wp.cincev.com, 2026-11-04).
+					if ( 0 === strncasecmp( $stmt, 'INSERT INTO ', 12 ) ) {
+						$stmt = 'REPLACE INTO ' . substr( $stmt, 12 );
 					}
 					try {
 						$db->exec( $stmt );

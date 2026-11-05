@@ -56,6 +56,14 @@ if ( ! is_array( $wp2pcl_db_tables ) ) {
 	$wp2pcl_db_tables = array();
 }
 
+// v2.0.12: retention (opt-in) + email notifications (opt-in).
+$wp2pcl_retention_enabled = ( '1' === (string) wp2pcloudfuncs::get_stored_val( PCLOUD_RETENTION_ENABLED, '0' ) );
+$wp2pcl_retention_keep    = max( 2, min( 999, intval( wp2pcloudfuncs::get_stored_val( PCLOUD_RETENTION_KEEP, '10' ) ) ) );
+$wp2pcl_notify_email      = (string) wp2pcloudfuncs::get_stored_val( PCLOUD_NOTIFY_EMAIL, '' );
+$wp2pcl_notify_on_fail    = ( '1' === (string) wp2pcloudfuncs::get_stored_val( PCLOUD_NOTIFY_ON_FAIL, '0' ) );
+$wp2pcl_notify_on_success = ( '1' === (string) wp2pcloudfuncs::get_stored_val( PCLOUD_NOTIFY_ON_SUCCESS, '0' ) );
+$wp2pcl_admin_email       = (string) get_option( 'admin_email', '' );
+
 $pl_dir_arr = explode( '/', plugin_dir_path( dirname( __FILE__ ) ) );
 
 $img_url = '';
@@ -213,6 +221,7 @@ if ( count( $recent_notifications ) > 0 ) {
 					<colgroup>
 						<col style="width: 200px"/>
 						<col style="width: auto"/>
+						<col style="width: 90px"/>
 						<col style="width: 100px"/>
 						<col style="width: 100px"/>
 					</colgroup>
@@ -220,18 +229,38 @@ if ( count( $recent_notifications ) > 0 ) {
 					<tr>
 						<th class="pcl_transl" data-i10nk="date_time">Date / Time</th>
 						<th class="pcl_transl" data-i10nk="name">Name</th>
+						<th class="pcl_transl" data-i10nk="size">Size</th>
 						<th class="pcl_transl" data-i10nk="restore">Restore</th>
 						<th class="pcl_transl" data-i10nk="download">Download</th>
 					</tr>
 					</thead>
 					<tbody id="pcloudListBackups">
 					<tr>
-						<td colspan="4" class="pcl_transl" data-i10nk="no_backups_yet">This is where your backups will
+						<td colspan="5" class="pcl_transl" data-i10nk="no_backups_yet">This is where your backups will
 							appear once you have some.
 						</td>
 					</tr>
 					</tbody>
 				</table>
+
+				<!-- Restore confirmation (v2.0.12): replaces the bare confirm(); opened by wp2pcl.js -->
+				<div id="wp2pcl-restore-modal" style="display: none">
+					<div class="wp2pcl-restore-dialog" role="dialog" aria-modal="true" aria-labelledby="wp2pcl_restore_ttl">
+						<h3 id="wp2pcl_restore_ttl" class="pcl_transl" data-i10nk="restore_confirm_ttl">Restore this backup?</h3>
+						<p class="wp2pcl-restore-warning pcl_transl" data-i10nk="restore_warning">
+							This will replace the current files and database of this website with the contents of the backup. Changes made since the backup was taken will be lost. This cannot be undone.
+						</p>
+						<div class="wp2pcl-restore-choices">
+							<p><label><input type="checkbox" id="wp2pcl_restore_files" checked="checked"/> <span class="pcl_transl" data-i10nk="restore_files_lbl">Restore the website files</span></label></p>
+							<p><label><input type="checkbox" id="wp2pcl_restore_db" checked="checked"/> <span class="pcl_transl" data-i10nk="restore_db_lbl">Restore the database</span></label></p>
+						</div>
+						<p class="wp2pcl-restore-error pcl_transl" data-i10nk="restore_nothing_selected" style="display: none">Select at least one of the two.</p>
+						<p class="wp2pcl-restore-actions">
+							<button type="button" class="button pcl_transl" id="wp2pcl_restore_cancel" data-i10nk="cancel">Cancel</button>
+							<button type="button" class="button button-primary pcl_transl" id="wp2pcl_restore_go" data-i10nk="restore_confirm_btn">Restore now</button>
+						</p>
+					</div>
+				</div>
 
 			</div>
 
@@ -395,6 +424,46 @@ if ( count( $recent_notifications ) > 0 ) {
 							<?php echo esc_html( $last_backup_data ); ?>
 						<?php endif; ?>
 					</div>
+
+					<input type="hidden" name="wp2pcl_nonce" value="<?php echo esc_attr( $nonce ); ?>"/>
+
+				</form>
+			</div>
+
+			<div class="wp2pcloud-register-wrap wp2pcl-extras" style="padding-top: 30px; padding-bottom: 30px">
+				<h4 class="pcl_transl" data-i10nk="notify_ttl">Email notifications:</h4>
+
+				<form action="" id="wp2pcl_extras_form" autocomplete="off">
+
+					<div id="setting-error-extras_updated" class="updated settings-error below-h2" style="display: none">
+						<p class="pcl_transl" data-i10nk="your_sett_saved">Your settings are saved</p>
+					</div>
+
+					<div class="below-h2 wp2pcl-extras-row">
+						<label for="wp2pcl_notify_on_fail">
+							<input type="checkbox" name="wp2pcl_notify_on_fail" id="wp2pcl_notify_on_fail" value="1" <?php checked( $wp2pcl_notify_on_fail ); ?>/>
+							<span class="pcl_transl" data-i10nk="notify_on_fail_lbl">Email me when a backup fails</span>
+						</label>
+					</div>
+					<div class="below-h2 wp2pcl-extras-row">
+						<label for="wp2pcl_notify_on_success">
+							<input type="checkbox" name="wp2pcl_notify_on_success" id="wp2pcl_notify_on_success" value="1" <?php checked( $wp2pcl_notify_on_success ); ?>/>
+							<span class="pcl_transl" data-i10nk="notify_on_success_lbl">Email me when a backup completes</span>
+						</label>
+					</div>
+					<div class="below-h2 wp2pcl-extras-row">
+						<label for="wp2pcl_notify_email" class="pcl_transl" data-i10nk="notify_email_lbl">Send to:</label>
+						<input type="email" name="wp2pcl_notify_email" id="wp2pcl_notify_email" class="regular-text" value="<?php echo esc_attr( $wp2pcl_notify_email ); ?>" placeholder="<?php echo esc_attr( $wp2pcl_admin_email ); ?>"/>
+					</div>
+
+					<p class="wp2pcl-retention">
+						<label for="wp2pcl_retention_enabled">
+							<input type="checkbox" name="wp2pcl_retention_enabled" id="wp2pcl_retention_enabled" value="1" <?php checked( $wp2pcl_retention_enabled ); ?>/>
+							<span class="pcl_transl" data-i10nk="retention_lbl">Delete old backups from pCloud automatically and keep only the last</span>
+						</label>
+						<input type="number" name="wp2pcl_retention_keep" id="wp2pcl_retention_keep" min="2" max="999" step="1" value="<?php echo esc_attr( $wp2pcl_retention_keep ); ?>"/>
+						<span class="pcl_transl" data-i10nk="retention_suffix">backups of this website.</span>
+					</p>
 
 					<input type="hidden" name="wp2pcl_nonce" value="<?php echo esc_attr( $nonce ); ?>"/>
 

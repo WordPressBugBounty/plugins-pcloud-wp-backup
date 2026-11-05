@@ -1029,12 +1029,21 @@ class WP2PcloudFileBackup {
 						return $resume_from; // Next poll continues from the corrected offset.
 					}
 
+					wp2pclouddebugger::log( 'upload_chunk() - write exception: ' . $dbg_msg );
+
+					// Transport error / timeout. After a few in a row at the same offset ask pCloud
+					// what the session really holds (a chunk may have landed although its response
+					// was lost) and give a wedged session up instead of retrying it for days.
+					$resume_from = $this->recover_after_write_failure( $upload_id, $uploadoffset, $filesize, $num_failures + 1 );
+					if ( $resume_from > $uploadoffset ) {
+						return $resume_from;
+					}
+
 					$retry_in = $num_failures * 2;
 					if ( $retry_in > 60 ) {
 						$retry_in = 60;
 					}
 					wp2pcloudlogger::info( 'Upload failed with message: ' . $dbg_msg . ' will retry in: ' . $retry_in . ' sec.' );
-					wp2pclouddebugger::log( 'upload_chunk() - write exception: ' . $dbg_msg );
 					if ( $retry_in > 0 ) {
 						sleep( $retry_in );
 					}
@@ -1129,6 +1138,15 @@ class WP2PcloudFileBackup {
 						}
 
 						$num_failures++;
+
+						$resume_from = $this->recover_after_write_failure( $upload_id, $uploadoffset, $filesize, $num_failures );
+						if ( $resume_from > $uploadoffset ) {
+							$uploadoffset           = $resume_from;
+							$params['uploadoffset'] = $resume_from;
+							fseek( $file, $resume_from ); // phpcs:ignore
+							continue 2; // A chunk did land on pCloud; carry on after it.
+						}
+
 						$retry_in = min( $num_failures * 5, 30 );
 						sleep( $retry_in );
 					}
@@ -1172,6 +1190,60 @@ class WP2PcloudFileBackup {
 		}
 
 		wp2pclouddebugger::log( 'get_upload_session_size() - unexpected response: ' . wp_json_encode( $response_json ) );
+
+		return -1;
+	}
+
+	/**
+	 * Recover from repeated transport failures (timeouts, connection errors) of `upload_write`.
+	 *
+	 * pCloud answers a write at a stale offset with 2068 (handled by resync_upload_offset()),
+	 * but two other shapes were seen on wp.cincev.com (2026-11-04):
+	 *  - the chunk reached pCloud and only the response was lost — the next write at our
+	 *    offset would get 2068 anyway, so ask `upload_info` straight away and resume behind
+	 *    the bytes pCloud holds;
+	 *  - a wedged session: `upload_info` answers instantly, yet every `upload_write` to that
+	 *    session (any offset, even an append) hangs until the client times out. Retrying it
+	 *    would spin for up to `max_num_failures` ticks (days). Abandon the session instead;
+	 *    the event processor then opens a fresh one and uploads the file again.
+	 * When `upload_info` fails too the network itself is down: keep retrying as before.
+	 *
+	 * @param int $upload_id    pCloud Upload ID.
+	 * @param int $uploadoffset Offset the failed write was aimed at.
+	 * @param int $filesize     Size of the local file being uploaded.
+	 * @param int $consecutive  Consecutive failed writes at this offset, including this one.
+	 *
+	 * @return int Offset to resume from (greater than $uploadoffset), or -1 to retry as usual.
+	 * @throws WP2PcloudUploadException When the session must be abandoned (session_unusable = true).
+	 */
+	private function recover_after_write_failure( int $upload_id, int $uploadoffset, int $filesize, int $consecutive ): int {
+
+		$probe_after   = max( 1, intval( apply_filters( 'pcloud_upload_probe_after_failures', 3 ) ) );
+		$abandon_after = max( $probe_after, intval( apply_filters( 'pcloud_upload_abandon_after_failures', 6 ) ) );
+
+		if ( $consecutive < $probe_after || $upload_id <= 0 ) {
+			return -1;
+		}
+
+		$remote_size = $this->get_upload_session_size( $upload_id );
+
+		if ( $remote_size < 0 ) {
+			wp2pclouddebugger::log( 'recover_after_write_failure() - session ' . $upload_id . ': upload_info failed as well after ' . $consecutive . ' failed writes; network trouble, keep retrying' );
+			return -1;
+		}
+
+		if ( $remote_size > $uploadoffset && $remote_size <= $filesize ) {
+			wp2pclouddebugger::log( 'recover_after_write_failure() - session ' . $upload_id . ': local offset ' . $uploadoffset . ', pCloud holds ' . $remote_size . ' bytes (a write landed without a response); resuming from ' . $remote_size );
+			wp2pcloudlogger::info( 'Upload offset resynced with pCloud: resuming from ' . $remote_size . ' bytes.' );
+			return $remote_size;
+		}
+
+		if ( $consecutive >= $abandon_after ) {
+			wp2pclouddebugger::log( 'recover_after_write_failure() - session ' . $upload_id . ' answers upload_info (' . $remote_size . ' bytes) but ' . $consecutive . ' consecutive writes at offset ' . $uploadoffset . ' failed; abandoning session' );
+			throw new WP2PcloudUploadException( 'upload session ' . $upload_id . ' no longer accepts writes at offset ' . $uploadoffset . ' (' . $consecutive . ' failures in a row); abandoning it', $uploadoffset, true );
+		}
+
+		wp2pclouddebugger::log( 'recover_after_write_failure() - session ' . $upload_id . ': pCloud holds ' . $remote_size . ' bytes, local offset ' . $uploadoffset . '; failure ' . $consecutive . '/' . $abandon_after . ' before the session is abandoned' );
 
 		return -1;
 	}
@@ -1476,6 +1548,102 @@ class WP2PcloudFileBackup {
 
 			wp2pcloudfuncs::set_operation( $op_data );
 		}
+	}
+
+	/**
+	 * Retention (v2.0.12): remove this site's oldest backup folders on pCloud so that at most
+	 * `$keep` remain. Opt-in; called only after a backup has completed and its state was reset.
+	 *
+	 * Deliberately conservative:
+	 *  - Looks only inside this site's own folder (PCLOUD_BACKUP_DIR).
+	 *  - Considers only sub-folders named like the plugin names them (`YYYYMMDD_HHMM`). Anything
+	 *    else — older naming schemes, folders the user created by hand — is never touched.
+	 *  - Never deletes the folder of the backup that just finished (`$current_folder_id`), and
+	 *    never goes below two remaining backups whatever `$keep` says.
+	 *  - A listing or delete failure is logged and skipped; nothing is retried, nothing throws.
+	 *  - At most `$max_per_run` folders go per call. This runs inside the poll / cron request
+	 *    that finished the backup, and each delete is one pCloud round-trip; a site enabling
+	 *    retention with 80 old backups must not turn that request into a minute-long one. The
+	 *    rest goes after the next backups.
+	 *
+	 * @param int $keep              How many most-recent backups to keep.
+	 * @param int $current_folder_id pCloud folder id of the backup that just completed.
+	 * @param int $max_per_run       Upper bound on deletions per call.
+	 *
+	 * @return string[] Names of the folders that were deleted.
+	 */
+	public function prune_old_backups( int $keep, int $current_folder_id = 0, int $max_per_run = 5 ): array {
+
+		$keep        = max( 2, $keep );
+		$max_per_run = max( 1, $max_per_run );
+
+		$list_url = $this->apiep . '/listfolder?path=/' . str_replace( '%2F', '/', rawurlencode( PCLOUD_BACKUP_DIR ) ) . '&access_token=' . $this->authkey;
+		$response = wp_remote_get( $list_url );
+		if ( is_wp_error( $response ) || ! is_array( $response ) ) {
+			wp2pclouddebugger::log( 'prune_old_backups() - listfolder failed: ' . ( is_wp_error( $response ) ? $response->get_error_message() : 'no response' ) );
+			return array();
+		}
+
+		$body = json_decode( (string) wp_remote_retrieve_body( $response ) );
+		if ( ! is_object( $body ) || ! property_exists( $body, 'result' ) || 0 !== intval( $body->result )
+			|| ! property_exists( $body, 'metadata' ) || ! property_exists( $body->metadata, 'contents' ) || ! is_array( $body->metadata->contents ) ) {
+			wp2pclouddebugger::log( 'prune_old_backups() - unexpected listfolder response: ' . substr( (string) wp_remote_retrieve_body( $response ), 0, 200 ) );
+			return array();
+		}
+
+		$backups = array();
+		foreach ( $body->metadata->contents as $item ) {
+			if ( ! is_object( $item ) || empty( $item->isfolder ) || ! isset( $item->name, $item->folderid ) ) {
+				continue;
+			}
+			if ( ! preg_match( '/^\d{8}_\d{4}$/', (string) $item->name ) ) {
+				continue; // Not one of ours.
+			}
+			$backups[ (string) $item->name ] = intval( $item->folderid );
+		}
+
+		// Folder names are UTC timestamps, so sorting by name is sorting by age.
+		krsort( $backups, SORT_STRING );
+
+		if ( count( $backups ) <= $keep ) {
+			wp2pclouddebugger::log( 'prune_old_backups() - ' . count( $backups ) . ' backup(s) on pCloud, keeping ' . $keep . ': nothing to remove' );
+			return array();
+		}
+
+		// Oldest first, so a capped run always removes the oldest ones.
+		$victims = array_reverse( array_slice( $backups, $keep, null, true ), true );
+		$deleted = array();
+
+		wp2pclouddebugger::log( 'prune_old_backups() - ' . count( $backups ) . ' backup(s) on pCloud, keeping ' . $keep . ', ' . count( $victims ) . ' to remove (max ' . $max_per_run . ' now)' );
+
+		foreach ( $victims as $name => $folder_id ) {
+			if ( count( $deleted ) >= $max_per_run ) {
+				break;
+			}
+			if ( $folder_id < 1 || $folder_id === $current_folder_id ) {
+				continue;
+			}
+
+			$del_url = $this->apiep . '/deletefolderrecursive?folderid=' . $folder_id . '&access_token=' . $this->authkey;
+			$del     = wp_remote_get( $del_url );
+			$del_ok  = false;
+			if ( ! is_wp_error( $del ) && is_array( $del ) ) {
+				$del_body = json_decode( (string) wp_remote_retrieve_body( $del ) );
+				$del_ok   = is_object( $del_body ) && property_exists( $del_body, 'result' ) && 0 === intval( $del_body->result );
+				if ( ! $del_ok ) {
+					wp2pclouddebugger::log( 'prune_old_backups() - delete of ' . $name . ' (folderid ' . $folder_id . ') refused: ' . substr( (string) wp_remote_retrieve_body( $del ), 0, 200 ) );
+				}
+			} else {
+				wp2pclouddebugger::log( 'prune_old_backups() - delete of ' . $name . ' failed: ' . ( is_wp_error( $del ) ? $del->get_error_message() : 'no response' ) );
+			}
+
+			if ( $del_ok ) {
+				$deleted[] = (string) $name;
+				wp2pclouddebugger::log( 'prune_old_backups() - removed old backup ' . $name . ' (folderid ' . $folder_id . ')' );
+			}
+		}
+
+		return $deleted;
 	}
 
 }

@@ -4,7 +4,7 @@ Tags: backup, pCloud
 Requires at least: 5.0
 Tested up to: 7.1.1
 Requires PHP: 8.0
-Stable tag: 2.0.11
+Stable tag: 2.0.12
 License: GPLv3 or later
 
 The pCloud WP Backup plugin will help you backup everything on your blog with one click and store it in the cloud in the most secure way.
@@ -57,6 +57,17 @@ If the manual backup mode works it means that the plugin is functioning correctl
 1. Here is a screenshot of the plugin in action
 
 == Changelog ==
+
+= 2.0.12 =
+* New: optional retention. Tick "Delete old backups from pCloud automatically" at the bottom of the settings page and choose how many of this site's backups to keep; older ones are removed after each successful backup. Off by default; nothing changes unless you turn it on.
+* New: email notifications when a backup fails and/or completes, sent to the site admin address or one you choose. Off by default.
+* New: restoring now shows a clear warning and lets you choose files only, database only, or both. A database-only restore downloads just the database archive.
+* New: the backup list shows the size of each backup.
+* Fix: the Download button now gives direct download links for the selected backup's archives (with their sizes) instead of opening the pCloud web app, which lost the selection on login and sent EU accounts to the US site.
+* Fix: a restore request that found no archives no longer starts an empty restore.
+* Fix: a scheduled backup that fails while preparing the archives is now reported and does not immediately start over on the next scheduler run.
+* Fix: an upload that keeps timing out on one pCloud upload session no longer retries that session for days; the plugin now checks what pCloud already received, resumes after it, or restarts the archive on a fresh session.
+* Fix: a restore no longer skips a backup file silently when pCloud fails to answer a download-link request; the request is retried and, if it still fails, the restore is refused with a clear message instead of restoring an incomplete set. The log now also says when the database was not restored because no database archive was downloaded.
 
 = 2.0.11 =
 * Fix: automatic backups never ran when the "start between" hours crossed midnight (for example from 22:00 to 06:00). Such windows now work as expected.

@@ -235,3 +235,26 @@
 .wp2pcl-chips code { background: none; padding: 0; }
 .wp2pcl-chip-remove { border: 0; background: none; cursor: pointer; color: #b32d2e; font-size: 16px; line-height: 1; padding: 0 4px; }
 .wp2pcl-muted { color: #787c82; font-style: italic; }
+
+/* Restore confirmation dialog (v2.0.12) */
+#wp2pcl-restore-modal { position: fixed; inset: 0; z-index: 999999; background: rgba(0, 0, 0, 0.55); display: flex; align-items: center; justify-content: center; }
+#wp2pcl-restore-modal .wp2pcl-restore-dialog { background: #fff; border-radius: 6px; box-shadow: 0 10px 40px rgba(0, 0, 0, 0.35); width: 480px; max-width: calc(100% - 32px); padding: 20px 24px; }
+#wp2pcl-restore-modal h3 { margin: 0 0 10px; }
+#wp2pcl-restore-modal .wp2pcl-restore-warning { padding: 10px 12px; border-left: 4px solid #d63638; background: #fcf0f1; margin: 0 0 14px; }
+#wp2pcl-restore-modal .wp2pcl-restore-choices p { margin: 6px 0; }
+#wp2pcl-restore-modal .wp2pcl-restore-error { color: #d63638; margin: 6px 0 0; }
+#wp2pcl-restore-modal .wp2pcl-restore-actions { display: flex; justify-content: flex-end; gap: 8px; margin: 18px 0 0; }
+
+/* Email notifications + retention (v2.0.12) */
+.wp2pcl-extras .wp2pcl-extras-row { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
+.wp2pcl-extras .wp2pcl-extras-row label { display: inline-flex; align-items: center; gap: 6px; }
+.wp2pcl-extras #wp2pcl_notify_email.wp2pcl-invalid { border-color: #d63638; }
+.wp2pcl-extras .wp2pcl-retention { margin: 26px 0 0; font-size: 11px; color: #a7aaad; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.wp2pcl-extras .wp2pcl-retention label { display: inline-flex; align-items: center; gap: 4px; }
+.wp2pcl-extras .wp2pcl-retention input[type="checkbox"] { width: 12px; height: 12px; min-width: 12px; margin: 0; }
+.wp2pcl-extras .wp2pcl-retention input[type="checkbox"]:checked::before { width: 12px; height: 12px; margin: -2px 0 0 -2px; }
+.wp2pcl-extras .wp2pcl-retention input[type="number"] { width: 58px; min-height: 22px; font-size: 11px; padding: 0 2px 0 6px; line-height: 1; }
+.wp2pcl-download-row td { background: #f6f7f7; }
+.wp2pcl-download-hint { display: block; color: #50575e; margin-bottom: 4px; }
+.wp2pcl-download-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 18px; }
+.wp2pcl-download-list li { margin: 0; font-family: monospace; }

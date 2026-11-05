@@ -370,14 +370,69 @@ jQuery(
 
 		/**
 		 * RESTORE PROCEDURE ->
-		 * RESTORE PROCEDURE ->
+		 * v2.0.12: an in-page dialog with a clear warning and a files / database choice replaces
+		 * the bare confirm(). A "database only" restore never downloads the site archives.
 		 */
+		const restoreModal = $( '#wp2pcl-restore-modal' );
+		let restorePending = null; // { btn, fileId, folderId } while the dialog is open
+
+		function closeRestoreModal()
+		{
+			restoreModal.hide();
+			if ( restorePending && restorePending.btn ) {
+				restorePending.btn.attr( 'disabled', false ).removeClass( 'disabled' );
+			}
+			restorePending = null;
+		}
+
+		function startRestore( fileId, folderId, restoreFiles, restoreDb, btn )
+		{
+			$.getJSON(
+				ajax_url + "&method=check_can_restore",
+				(data) =>
+				{
+					if (data['status'] !== "undefined") {
+						if (parseInt( data['status'] ) === 0) {
+							$.post(
+								ajax_url + '&method=restore_archive',
+								{
+									'file_id': fileId,
+									'folder_id': folderId,
+									'restore_files': restoreFiles ? '1' : '0',
+									'restore_db': restoreDb ? '1' : '0',
+									'wp2pcl_nonce': wp2pcl_nonce
+								},
+								( resp ) =>
+								{
+									// The success reply carries no message; every refusal does.
+									if ( resp && resp.msg ) {
+										_display_error( resp.msg );
+										btn.attr( 'disabled', false ).removeClass( 'disabled' );
+									}
+								},
+								'JSON'
+							);
+						} else {
+							$( '#message' ).html( data['msg'] );
+
+							btn.attr( 'disabled', false );
+							btn.removeClass( 'disabled' );
+						}
+					}
+				}
+			);
+		}
+
 		$( 'body' ).on(
 			'click',
 			'.backup-file',
 			(e) =>
 			{
 				let btn = $( e.currentTarget );
+
+				if ( btn.hasClass( 'disabled' ) ) {
+					return;
+				}
 
 				btn.attr( 'disabled', 'disabled' );
 				btn.addClass( 'disabled' );
@@ -393,33 +448,171 @@ jQuery(
 					folderId = 0;
 				}
 
-				if (confirm( 'Are you sure?' )) {
-					$.getJSON(
-						ajax_url + "&method=check_can_restore",
-						(data) =>
-						{
-							if (data['status'] !== "undefined") {
-								if (parseInt( data['status'] ) === 0) {
-									$.post(
-										ajax_url + '&method=restore_archive',
-										{
-											'file_id': fileId,
-											'folder_id': folderId,
-											'wp2pcl_nonce': wp2pcl_nonce
-										}
-									);
-								} else {
-									$( '#message' ).html( data['msg'] );
+				restorePending = { btn: btn, fileId: fileId, folderId: folderId };
 
-									btn.attr( 'disabled', false );
-									btn.removeClass( 'disabled' );
-								}
-							}
-						}
-					);
+				if ( restoreModal.length === 0 ) {
+					// Dialog markup missing — keep the pre-2.0.12 behaviour.
+					if ( confirm( 'Are you sure?' ) ) {
+						restorePending = null;
+						startRestore( fileId, folderId, true, true, btn );
+					} else {
+						closeRestoreModal();
+					}
+					return;
 				}
+
+				// One archive file (not a backup folder) offers no files/database choice.
+				const single   = ( folderId === 0 );
+				const hasDb    = btn.attr( 'data-has-db' ) !== '0';
+				const hasFiles = btn.attr( 'data-has-files' ) !== '0';
+
+				$( '#wp2pcl_restore_files' ).prop( 'checked', hasFiles ).prop( 'disabled', ! hasFiles );
+				$( '#wp2pcl_restore_db' ).prop( 'checked', hasDb ).prop( 'disabled', ! hasDb );
+				restoreModal.find( '.wp2pcl-restore-choices' ).toggle( ! single );
+				restoreModal.find( '.wp2pcl-restore-error' ).hide();
+				restoreModal.show();
+				setTranslations();
 			}
 		);
+
+		restoreModal.on( 'click', '#wp2pcl_restore_cancel', closeRestoreModal );
+		restoreModal.on( 'click', ( e ) => { if ( e.target === restoreModal.get( 0 ) ) { closeRestoreModal(); } } );
+		$( document ).on( 'keydown', ( e ) => { if ( e.key === 'Escape' && restoreModal.is( ':visible' ) ) { closeRestoreModal(); } } );
+
+		restoreModal.on(
+			'click',
+			'#wp2pcl_restore_go',
+			() =>
+			{
+				if ( ! restorePending ) {
+					return;
+				}
+				const single       = ( restorePending.folderId === 0 );
+				const restoreFiles = single || $( '#wp2pcl_restore_files' ).is( ':checked' );
+				const restoreDb    = single || $( '#wp2pcl_restore_db' ).is( ':checked' );
+
+				if ( ! restoreFiles && ! restoreDb ) {
+					restoreModal.find( '.wp2pcl-restore-error' ).show();
+					return;
+				}
+
+				const p        = restorePending;
+				restorePending = null; // the button stays disabled: the restore is starting
+				restoreModal.hide();
+				startRestore( p.fileId, p.folderId, restoreFiles, restoreDb, p.btn );
+			}
+		);
+
+		/**
+		 * DOWNLOAD A BACKUP (v2.0.12) ->
+		 * Links are fetched on click (pCloud links expire) and are forced downloads, so the
+		 * page stays where it is. A backup folder gets a row of per-archive links (pCloud does
+		 * not give OAuth tokens a zip-of-folder link). The old hard-coded my.pcloud.com
+		 * "#folder=…" link lost its fragment on the login redirect and sent EU accounts to
+		 * the US web app.
+		 */
+		$( 'body' ).on(
+			'click',
+			'.wp2pcl-download',
+			(e) =>
+			{
+				e.preventDefault();
+
+				const btn = $( e.currentTarget );
+				if ( btn.hasClass( 'disabled' ) ) {
+					return;
+				}
+
+				// Second click on the same button just folds the link row away.
+				const row      = btn.closest( 'tr' );
+				const existing = row.next( 'tr.wp2pcl-download-row' );
+				if ( existing.length ) {
+					existing.remove();
+					return;
+				}
+
+				const orig = btn.html();
+				btn.attr( 'disabled', 'disabled' ).addClass( 'disabled' ).text( __( 'preparing_download', 'Preparing download…' ) );
+
+				const failMsg = __( 'download_failed', 'Could not prepare the download link. Please try again.' );
+
+				$.getJSON(
+					ajax_url + '&method=get_download_link'
+					+ '&folder_id=' + encodeURIComponent( btn.attr( 'data-folder-id' ) || '0' )
+					+ '&file_id=' + encodeURIComponent( btn.attr( 'data-file-id' ) || '0' )
+					+ '&wp2pcl_nonce=' + wp2pcl_nonce
+				).done(
+					( data ) =>
+					{
+						if ( data && parseInt( data.status ) === 0 && data.url ) {
+							window.location.assign( data.url );
+						} else if ( data && parseInt( data.status ) === 0 && Array.isArray( data.files ) && data.files.length ) {
+							$( 'tr.wp2pcl-download-row' ).remove();
+							const cell = $( '<td colspan="5"></td>' );
+							cell.append( $( '<span class="wp2pcl-download-hint"></span>' ).text( __( 'download_files_hint', 'This backup is made of the archives below; a manual restore needs all of them:' ) ) );
+							const list = $( '<ul class="wp2pcl-download-list"></ul>' );
+							data.files.forEach( function ( f ) {
+								const li = $( '<li></li>' );
+								li.append( $( '<a></a>' ).attr( { 'href': f.url, 'download': f.name, 'rel': 'noopener' } ).text( f.name ) );
+								li.append( $( '<span class="wp2pcl-entry-size"></span>' ).text( ' ' + _humanFileSize( parseInt( f.size ) || 0, 1024 ) ) );
+								list.append( li );
+							} );
+							cell.append( list );
+							row.after( $( '<tr class="wp2pcl-download-row"></tr>' ).attr( 'data-folder-id', btn.attr( 'data-folder-id' ) || '0' ).append( cell ) );
+						} else {
+							let msg = failMsg;
+							if ( data && data.web_url ) {
+								msg += ' <a href="' + data.web_url + '" target="_blank" rel="noopener">pCloud</a>';
+							}
+							_display_error( msg );
+						}
+					}
+				).fail(
+					() => { _display_error( failMsg ); }
+				).always(
+					() =>
+					{
+						btn.html( orig ).attr( 'disabled', false ).removeClass( 'disabled' );
+						setTranslations();
+					}
+				);
+			}
+		);
+
+		/**
+		 * EMAIL NOTIFICATIONS + RETENTION (v2.0.12) -> auto-saved on change, no Save button.
+		 */
+		const extrasForm = $( '#wp2pcl_extras_form' );
+		if ( extrasForm.length ) {
+			let extrasTimer       = null;
+			let extrasNoticeTimer = null;
+
+			function persistExtras()
+			{
+				$.post(
+					ajax_url + '&method=set_extras',
+					extrasForm.serialize(),
+					( data ) =>
+					{
+						if ( ! data || data.status !== 0 ) {
+							_display_error( __( 'invalid_resp_srv', 'Invalid response from the server:' ) );
+							return;
+						}
+						$( '#wp2pcl_notify_email' ).toggleClass( 'wp2pcl-invalid', !! data.email_invalid );
+						$( '#wp2pcl_retention_keep' ).val( data.retention_keep );
+
+						const notice = $( '#setting-error-extras_updated' ).stop( true, true ).show();
+						clearTimeout( extrasNoticeTimer );
+						extrasNoticeTimer = setTimeout( () => { notice.fadeOut( 300 ); }, 1500 );
+					},
+					'JSON'
+				);
+			}
+
+			extrasForm.on( 'change', 'input', () => { clearTimeout( extrasTimer ); extrasTimer = setTimeout( persistExtras, 300 ); } );
+			extrasForm.on( 'input', '#wp2pcl_notify_email, #wp2pcl_retention_keep', () => { clearTimeout( extrasTimer ); extrasTimer = setTimeout( persistExtras, 900 ); } );
+			extrasForm.submit( ( e ) => { e.preventDefault(); clearTimeout( extrasTimer ); persistExtras(); } );
+		}
 
 		/**
 		 * BACKUP PROCEDURE ->
@@ -740,38 +933,58 @@ jQuery(
 				{
 					if ( typeof data.status !== "undefined" && parseInt( data.status ) === 0 && typeof data.contents !== "undefined" ) {
 
+						// Keep an open download-link row alive across this periodic rebuild.
+						const openDl   = $( 'tr.wp2pcl-download-row' ).first();
+						const openDlId = openDl.length ? String( openDl.attr( 'data-folder-id' ) ) : '';
+						const openDlEl = openDl.length ? openDl.detach() : null;
+
 						backupsArea.html( '' );
 
-						for ( const [, item] of Object.entries( data.contents ) ) {
+						// Newest first.
+						const items = Object.values( data.contents ).filter( function ( item ) {
+							return item && typeof item['name'] === 'string' && ( item['isfolder'] || item['contenttype'] === "application/zip" );
+						} ).sort( function ( a, b ) {
+							return new Date( b['created'] ).getTime() - new Date( a['created'] ).getTime();
+						} );
 
-							let foundItemType = null;
-							if ( item['name'].match( /\d{1,2}\.\d{1,2}\.\d{4}$/ ) ) {
-								foundItemType = 'folder';
-							} else if (item['contenttype'] === "application/zip" || typeof data['folderid'] !== "undefined") {
-								foundItemType = 'file';
-							} else {
-								continue;
-							}
+						items.forEach( function ( item ) {
+
+							const isFolder = !! item['isfolder'];
+							const folderId = isFolder ? ( parseInt( item['folderid'] ) || 0 ) : 0;
+							const fileId   = isFolder ? 0 : ( parseInt( item['fileid'] ) || 0 );
+							const size     = parseInt( item['size'] ) || 0;
+							const name     = String( item['name'] );
+							// A backup folder reports what it holds (server-side summary); a lone file is both.
+							const hasDb    = isFolder ? ( item['has_db'] ? '1' : '0' ) : '1';
+							const hasFiles = isFolder ? ( item['has_files'] ? '1' : '0' ) : '1';
 
 							let myDate  = new Date( item['created'] );
 							let dformat = myDate.toLocaleDateString() + " " + myDate.toLocaleTimeString();
 
-							let download_link;
-							if ( foundItemType === 'folder' ) {
-								download_link = 'https://my.pcloud.com/#folder=' + item['folderid'] + '&page=filemanager';
-							} else {
-								download_link = 'https://my.pcloud.com/#file=' + data['folderid'] + '&page=filemanager';
-							}
+							const row = $( '<tr></tr>' );
+							row.append( $( '<td></td>' ).text( dformat ) );
+							row.append( $( '<td></td>' ).text( name ) );
+							row.append( $( '<td></td>' ).text( size > 0 ? _humanFileSize( size, 1024 ) : '' ) );
+							row.append(
+								$( '<td></td>' ).append(
+									$( '<button type="button" class="button backup-file pcl_transl" data-i10nk="restore_backup">Restore backup</button>' )
+										.attr( { 'data-file-id': fileId, 'data-folder-id': folderId, 'data-file-size': size, 'data-has-db': hasDb, 'data-has-files': hasFiles } )
+								)
+							);
+							row.append(
+								$( '<td></td>' ).append(
+									$( '<button type="button" class="button wp2pcl-download pcl_transl" data-i10nk="download">Download</button>' )
+										.attr( { 'data-file-id': fileId, 'data-folder-id': folderId, 'data-name': name } )
+								)
+							);
+							backupsArea.append( row );
 
-							const html = '<tr>' +
-								'<td><a target="blank_" href="' + download_link + '">' + dformat + '</a></td>' +
-								'<td>' + item['name'] + '</td>' +
-								'<td><button type="button" data-file-id="' + item['fileid'] + '" data-folder-id="' + item['folderid'] + '" data-file-size="' + item['size'] + '" ' +
-								'       class="button backup-file pcl_transl" data-i10nk=\'restore_backup\'>Restore backup</button></td>' +
-								'<td><a href="' + download_link + '" target="_blank" class="button pcl_transl" data-i10nk=\'download\'>Download</a></td>' +
-								'</tr> ';
-							backupsArea.append( html );
-						}
+							if ( openDlEl && openDlId !== '' && openDlId === String( folderId ) ) {
+								row.after( openDlEl );
+							}
+						} );
+
+						setTranslations();
 					}
 				}
 			);
