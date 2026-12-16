@@ -258,3 +258,32 @@
 .wp2pcl-download-hint { display: block; color: #50575e; margin-bottom: 4px; }
 .wp2pcl-download-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 18px; }
 .wp2pcl-download-list li { margin: 0; font-family: monospace; }
+
+/* What to expect from this server, before and during a backup. */
+#wp2pcl_server_notices {
+	box-sizing: border-box;
+	max-width: 900px;
+	margin: 0 0 12px;
+	padding: 10px 14px;
+	background: #fff;
+	border: 1px solid #c3c4c7;
+	border-left: 4px solid #72aee6;
+}
+
+#wp2pcl_server_notices h4 {
+	margin: 0 0 6px;
+}
+
+#wp2pcl_server_notices ul {
+	margin: 0 0 0 18px;
+	list-style: disc;
+}
+
+#wp2pcl_server_notices li {
+	margin: 0 0 4px;
+}
+
+#wp2pcl_server_notices li.wp2pcl-warn {
+	color: #b32d2e;
+	font-weight: 600;
+}

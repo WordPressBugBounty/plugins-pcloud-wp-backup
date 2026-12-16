@@ -4,7 +4,7 @@ Tags: backup, pCloud
 Requires at least: 5.0
 Tested up to: 7.1.1
 Requires PHP: 8.0
-Stable tag: 2.0.12
+Stable tag: 2.0.13
 License: GPLv3 or later
 
 The pCloud WP Backup plugin will help you backup everything on your blog with one click and store it in the cloud in the most secure way.
@@ -52,11 +52,31 @@ Click \"Backup Now\" and on the upper / right corner of the page you will see sm
 
 If the manual backup mode works it means that the plugin is functioning correctly, on the other hand - to work correctly in automatic ( scheduled ) mode the website needs to have enough visitors, so they can kick-up the backup process or at least someone needs to visit the admin page of the blog.
 
+= My hosting provider stops long-running requests. Will the backup still complete? =
+
+Since version 2.0.13 the archives are created, and unpacked during a restore, in short steps. If the server stops one of them, the plugin continues from the last saved position. Only the export and import of the database still run in one go, which can matter for very large databases. The settings page tells you what the plugin has noticed about your server before and during a backup. After starting a manual backup, please keep the page open until it finishes.
+
+= How much free disk space do I need? =
+
+The archives are created on your server before they are uploaded, so a backup needs free space for a compressed copy of your website. A restore needs more, because the backup is downloaded and unpacked next to your website before any file is replaced. If there is not enough space for unpacking, the restore stops before anything is changed.
+
 
 == Screenshots ==
 1. Here is a screenshot of the plugin in action
 
 == Changelog ==
+
+= 2.0.13 =
+* Fix: backups of larger sites no longer fail while the archives are being created on servers that stop long-running requests. The archives are now created in short steps that continue where the last one stopped, even in the middle of a large file.
+* Improved: archives are also split by size (about 500 MB of files each), and a progress bar is shown while files are being compressed.
+* Fix: when a backup stops while the archives are being created, the reason is now shown on the settings page; before, the message was written but hidden.
+* Fix: a scheduled backup that was stopped by the server no longer starts over again every few minutes.
+* Fix: the backup button can be used again after a backup ends or fails, without reloading the page.
+* New: the settings page now tells you what to expect from your server before and during a backup: request time limits, slow compression, the time left and low disk space.
+* Improved: restoring works in short steps too. The backup is unpacked next to your website first, and your files are only replaced once everything has been unpacked. This needs some free disk space.
+* Fix: a damaged or incomplete backup is now refused before anything on your website is changed, and a restore that was only partly successful is no longer reported as completed.
+* Fix: a backup whose archive went missing, changed or could not be saved on pCloud is now reported as failed instead of completed.
+* Fix: a second backup or restore can no longer be started while another one is running.
 
 = 2.0.12 =
 * New: optional retention. Tick "Delete old backups from pCloud automatically" at the bottom of the settings page and choose how many of this site's backups to keep; older ones are removed after each successful backup. Off by default; nothing changes unless you turn it on.
@@ -183,6 +203,9 @@ If the manual backup mode works it means that the plugin is functioning correctl
 
 
 == Upgrade Notice ==
+
+= 2.0.13 =
+Backups and restores of larger sites now continue where they stopped when the server ends a long request, and incomplete backups or restores are no longer reported as completed. Update recommended.
 
 = 2.0.6 =
 Security release (CSRF, CVE-2026-57757) plus a database-restore connection fix. Update recommended.

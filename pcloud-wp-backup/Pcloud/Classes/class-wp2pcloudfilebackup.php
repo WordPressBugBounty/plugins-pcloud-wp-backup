@@ -69,6 +69,13 @@ class WP2PcloudFileBackup {
 	private string $scan_root = '';
 
 	/**
+	 * Size of the files found by the current file walk.
+	 *
+	 * @var int $scan_bytes
+	 */
+	private int $scan_bytes = 0;
+
+	/**
 	 * Files and folders skipped by the exclusion patterns during the current walk.
 	 *
 	 * @var int $excluded_count
@@ -155,7 +162,8 @@ class WP2PcloudFileBackup {
 			// Watchdog timestamps (2.0.7). 'preparing' is the one state nothing could
 			// recover from: the browser poll refuses to advance it and the cron's
 			// in-progress override only covers auto mode, so a worker that died here
-			// left the plugin stuck until the failure counter aged out days later.
+			// left the plugin stuck until the failure counter aged out days later. Since 2.0.13
+			// it covers only the database dump and the file scan; `zipping` resumes by itself.
 			'preparing_since' => time(),
 			'zip_heartbeat'   => time(),
 		);
@@ -173,6 +181,7 @@ class WP2PcloudFileBackup {
 		foreach ( wp2pcloudfuncs::environment_snapshot( $local_backup_path_name ) as $key => $value ) {
 			wp2pclouddebugger::log( 'env | ' . $key . ': ' . $value );
 		}
+		wp2pclouddebugger::log( 'server check | ' . esc_html( WP2PcloudServerCheck::summary() ) );
 
 		$root_dir = rtrim( ABSPATH, '/' );
 
@@ -182,6 +191,7 @@ class WP2PcloudFileBackup {
 		$this->scan_root        = rtrim( str_replace( '\\', '/', $root_dir ), '/' );
 		$this->exclude_patterns = wp2pcloudfuncs::get_exclude_patterns();
 		$this->excluded_count   = 0;
+		$this->scan_bytes       = 0;
 		if ( ! empty( $this->exclude_patterns ) ) {
 			wp2pclouddebugger::log( 'Exclusion patterns: ' . implode( ' | ', $this->exclude_patterns ) );
 		}
@@ -247,120 +257,176 @@ class WP2PcloudFileBackup {
 				}
 			}
 
-			for ( $try = 0; $try < 5; $try ++ ) {
-
-				if ( $try > 0 ) {
-					// Remove any partial NNN_archive.zip files left by the previous attempt.
-					// Keep backup.sql.zip (created outside this retry loop and still valid).
-					$stale = glob( $local_backup_path_name . '/[0-9][0-9][0-9]_archive.zip' );
-					if ( is_array( $stale ) ) {
-						foreach ( $stale as $stale_file ) {
-							if ( is_writable( $stale_file ) ) {
-								@unlink( $stale_file ); // phpcs:ignore
-							}
-						}
-					}
-				}
-
-				wp2pclouddebugger::log( 'Attempt [ #' . ( $try + 1 ) . ' ] to create the ZIP archive!' );
-
-				$archive_files = $this->create_zip( $files, $local_backup_path_name );
-				if ( 0 < count( $archive_files ) ) {
-					break;
-				}
-
-				$operation             = wp2pcloudfuncs::get_operation();
-				$operation['failures'] = 0;
-				wp2pcloudfuncs::set_operation( $operation );
-
-				wp2pcloudfuncs::add_item_for_async_update( 'failures', 0 );
-
-				wp2pclouddebugger::log( 'Closing ZIP archive with attempt: ' . ( $try + 1 ) . ' failed, retrying!' );
-
-				$files = self::find_all_files( $root_dir );
-			}
-
-			if ( 0 === count( $archive_files ) ) {
-
-				wp2pcloudfuncs::set_operation();
-
-				wp2pcloudlogger::info( '<span>ERROR: Failed to create backup ZIP files !</span>' );
-				wp2pclouddebugger::log( 'Failed to create valid ZIP archives after all 5 tries!' );
-
-			} else {
-
-				sleep( 3 );
-
-				try {
-
-					wp2pclouddebugger::log( 'Archive seems ready, trying to validate it!' );
-
-					$this->validate_zip_archive_in_dir( $local_backup_path_name );
-
-					wp2pclouddebugger::log( 'Zip Archive - seems valid!' );
-
-				} catch ( Exception $e ) {
-
-					wp2pcloudlogger::info( '<span>ERROR: Backup archives not valid!</span>' );
-					wp2pclouddebugger::log( 'Invalid backup files detected, error: ' . $e->getMessage() );
-
-					wp2pcloudfuncs::set_operation();
-
-					throw new WP2PcloudBackupException( 'Backup archives failed validation: ' . $e->getMessage(), 0, $e );
-				}
+			try {
+				$this->validate_zip_archive_in_dir( $local_backup_path_name );
+			} catch ( Exception $e ) {
+				wp2pcloudlogger::info( '<span>ERROR: Backup archives not valid!</span>' );
+				wp2pclouddebugger::log( 'Invalid backup files detected, error: ' . $e->getMessage() );
+				throw new WP2PcloudBackupException( 'Backup archives failed validation: ' . $e->getMessage(), 0, $e );
 			}
 		} else {
 
 			wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='err_backup_arch_no_file'>ERROR: Backup archive file don't exist!</span>" );
 			wp2pclouddebugger::log( 'Backup file does not exist! PHP Zip extension is missing!' );
 
-			wp2pcloudfuncs::set_operation();
-
 			throw new WP2PcloudBackupException( 'PHP zip extension is missing; cannot create backup archive.' );
 		}
 
-		wp2pclouddebugger::log( 'Archiving process - COMPLETED!' );
+		// The site files are archived by zip_step(), a few seconds at a time, from here on.
+		$num_files = count( $files );
 
+		if ( $num_files > 500000 ) {
+			wp2pcloudfuncs::set_stored_val( PCLOUD_MAX_NUM_FAILURES_NAME, 15000 );
+		} elseif ( $num_files > 100000 ) {
+			wp2pcloudfuncs::set_stored_val( PCLOUD_MAX_NUM_FAILURES_NAME, 6000 );
+		} elseif ( $num_files > 40000 ) {
+			wp2pcloudfuncs::set_stored_val( PCLOUD_MAX_NUM_FAILURES_NAME, 3000 );
+		} elseif ( $num_files > 10000 ) {
+			wp2pcloudfuncs::set_stored_val( PCLOUD_MAX_NUM_FAILURES_NAME, 1000 );
+		}
+
+		$max_entries = (int) apply_filters( 'pcloud_zip_max_entries', 5000 );
+		$max_bytes   = (int) apply_filters( 'pcloud_zip_max_bytes', 500 * 1000 * 1000 );
+
+		wp2pclouddebugger::log( 'ZIP plan: ' . $num_files . ' files, ' . wp2pcloudfuncs::format_bytes( $this->scan_bytes ) . ' | split at ' . $max_entries . ' entries or ' . wp2pcloudfuncs::format_bytes( $max_bytes ) . ' raw' );
+		wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='start_create_zip'>Starting with creating ZIP archive, please wait...</span>" );
+
+		$this->resumable_zip()->prepare( $files, $max_entries, $max_bytes, $this->scan_bytes );
+
+		$op_data['state']         = 'zipping';
+		$op_data['zip_heartbeat'] = time();
+		$op_data['zip_done']      = 0;
+		$op_data['zip_total']     = $num_files;
+
+		$op_data['zip_bytes_total'] = $this->scan_bytes;
+		$op_data['zip_has_db']    = '' !== $sql_backup_file_name ? 1 : 0;
+
+		wp2pcloudfuncs::set_operation( $op_data );
+	}
+
+	/**
+	 * The writer working on this plugin's tmp directory.
+	 *
+	 * @param callable|null $on_progress See WP2PcloudResumableZip.
+	 *
+	 * @return WP2PcloudResumableZip
+	 */
+	private function resumable_zip( ?callable $on_progress = null ): WP2PcloudResumableZip {
+		return new WP2PcloudResumableZip(
+			$this->base_dir . '/tmp',
+			ABSPATH,
+			static function ( string $line ): void {
+				wp2pclouddebugger::log( esc_html( $line ) );
+			},
+			$on_progress
+		);
+	}
+
+	/**
+	 * One step of the `zipping` state: archive site files for about $budget seconds. Once all
+	 * of them are done, open the pCloud upload and hand over to the upload phase.
+	 *
+	 * Runs under the wp2pcl_event_processor() lock. A worker killed in here loses the few
+	 * seconds since its last commit; the next step resumes from there.
+	 *
+	 * @param array $operation Operation row.
+	 * @param float $budget    Seconds to work.
+	 *
+	 * @return array The operation row as it was saved.
+	 * @throws WP2PcloudBackupException When the backup cannot be completed.
+	 * @throws WP2PcloudZipAbortedException When this backup was stopped or replaced meanwhile.
+	 */
+	public function zip_step( array $operation, float $budget ): array {
+
+		$tmp_dir     = $this->base_dir . '/tmp/';
+		$on_progress = static function ( array $state ) use ( &$operation, $tmp_dir ): void {
+
+			$now = time();
+
+			// Sign of life for the watchdog, numbers for the progress bar.
+			$operation['zip_heartbeat'] = $now;
+			$operation['zip_done']      = $state['seen'];
+			$operation['zip_total']     = $state['total'];
+			$operation['zip_bytes']     = $state['bytes_done'] + intval( $state['entry']['read'] ?? 0 );
+			$operation['zip_work']      = $state['work'];
+
+			if ( $state['kills'] > intval( $operation['zip_kills'] ?? 0 ) ) {
+				$operation['zip_kills'] = $state['kills'];
+				$operation['zip_lived'] = $state['last_lived'];
+				WP2PcloudServerCheck::record_kill( $state['last_lived'] );
+			}
+
+			$closed = count( $state['archives'] );
+			for ( $i = intval( $operation['zip_closed'] ?? 0 ); $i < $closed; $i++ ) {
+				$size = wp2pcloudfuncs::format_bytes( (int) @filesize( $tmp_dir . $state['archives'][ $i ] ) ); // phpcs:ignore
+				wp2pcloudlogger::info( '[ ' . ( $i + 1 ) . " ] <span class='pcl_transl' data-i10nk='backup_file_size'>Backup file size:</span> ( $size )" );
+			}
+			$operation['zip_closed'] = $closed;
+
+			// Both logs are capped in size, and this phase can take hours on a slow server.
+			if ( $now - intval( $operation['zip_logged'] ?? 0 ) >= 30 ) {
+				$operation['zip_logged'] = $now;
+				wp2pclouddebugger::log( 'ZIP progress: ' . esc_html( $state['position'] ) . ' | ' . ( $now - $state['started'] ) . 's elapsed, step ' . $state['steps'] );
+			}
+
+			wp2pcloudfuncs::set_operation( $operation );
+		};
+
+		$state = $this->resumable_zip( $on_progress )->step( $budget );
+
+		if ( ! $state['done'] ) {
+			return $operation;
+		}
+
+		// All archives are on disk. Opening the upload needs the network: a short outage must
+		// not throw away what may have been hours of work, so try again on the next steps.
+		try {
+			$folder_id = $this->get_upload_dir_id();
+			$upload    = $this->create_upload();
+		} catch ( Exception $e ) {
+			$operation['finish_failures'] = intval( $operation['finish_failures'] ?? 0 ) + 1;
+			if ( $operation['finish_failures'] >= 3 ) {
+				throw new WP2PcloudBackupException( 'the upload to pCloud could not be started: ' . $e->getMessage(), 0, $e );
+			}
+			wp2pclouddebugger::log( 'zip_step() - cannot start the upload yet, will retry: ' . $e->getMessage() );
+			wp2pcloudfuncs::set_operation( $operation );
+			return $operation;
+		}
+
+		wp2pclouddebugger::log(
+			'Archiving process - COMPLETED! [ ' . $state['added'] . ' of ' . $state['total'] . ' files in ' . count( $state['archives'] )
+			. ' archive(s), ' . $state['skipped'] . ' skipped, ' . ( time() - $state['started'] ) . 's, ' . $state['steps'] . ' step(s) ]'
+		);
+		if ( $state['skipped'] > 0 ) {
+			wp2pcloudlogger::info( "<span style='color: red' class='pcl_transl' data-i10nk='error'>ERROR</span>: " . intval( $state['skipped'] ) . " <span class='pcl_transl' data-i10nk='n_files_not_added_2_archive'>was not added to the archive, check the debug log for more details!</span>" );
+		}
 		wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='zip_file_created'>Zip file is created! Uploading to pCloud</span>" );
 
-		if ( 'auto' === $mode ) {
-			$time_limit = ini_get( 'max_execution_time' );
-			if ( ! is_bool( $time_limit ) && intval( $time_limit ) === 0 ) {
-				wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='upd_strategy_once'>Upload strategy - at once !</span>" );
-				wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='pls_wait_may_take_time'>Please wait, may take time!</span>" );
-				wp2pclouddebugger::log( 'Upload strategy - at once !' );
-			} else {
-				wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='upd_strategy_chunks'>Upload strategy - chunk by chunk !</span>" );
-				wp2pclouddebugger::log( 'Upload strategy - chunk by chunk !' );
-			}
+		$upload_files = $state['archives'];
+		if ( ! empty( $operation['zip_has_db'] ) ) {
+			array_unshift( $upload_files, 'backup.sql.zip' );
 		}
 
-		$folder_id = self::get_upload_dir_id();
-
-		$upload = $this->create_upload();
-		if ( ! is_object( $upload ) ) {
-			wp2pclouddebugger::log( 'File -> upload -> "createUpload" not returning the expected data!' );
-			throw new Exception( 'File -> upload -> "createUpload" not returning the expected data!' );
-		} else {
-
-			$files_to_upload = array();
-			if ( ! empty( $sql_backup_file_name ) ) {
-				$files_to_upload[] = $sql_backup_file_name . '.zip';
-			}
-			foreach ( $archive_files as $file ) {
-				$files_to_upload[] = basename( $file );
-			}
-
-			$op_data['state']            = 'ready_to_push';
-			$op_data['folder_id']        = $folder_id;
-			$op_data['upload_id']        = $upload->uploadid;
-			$op_data['upload_files']     = wp_json_encode( $files_to_upload );
-			$op_data['current_file']     = 0;
-			$op_data['local_backup_dir'] = $local_backup_path_name;
-			$op_data['failures']         = 0;
-
-			wp2pcloudfuncs::set_operation( $op_data );
+		foreach ( array( 'preparing_since', 'zip_heartbeat', 'zip_done', 'zip_total', 'zip_closed', 'zip_logged', 'zip_has_db', 'zip_bytes', 'zip_bytes_total', 'zip_work', 'finish_failures' ) as $key ) {
+			unset( $operation[ $key ] );
 		}
+
+		$operation['state']            = 'ready_to_push';
+		$operation['folder_id']        = $folder_id;
+		$operation['upload_id']        = $upload->uploadid;
+		$operation['upload_files']     = wp_json_encode( $upload_files );
+		$operation['upload_sizes']     = wp_json_encode( array_combine( $upload_files, array_map( static fn( string $name ): int => (int) @filesize( $tmp_dir . $name ), $upload_files ) ) ); // phpcs:ignore
+		$sizes = json_decode( $operation['upload_sizes'], true );
+		WP2PcloudServerCheck::record_run( $state['bytes_done'], $state['work'], time() - $state['started'], (int) array_sum( is_array( $sizes ) ? $sizes : array() ) );
+		wp2pclouddebugger::log( 'server check | ' . esc_html( WP2PcloudServerCheck::summary() ) );
+
+		$operation['current_file']     = 0;
+		$operation['local_backup_dir'] = $this->base_dir . '/tmp';
+		$operation['failures']         = 0;
+
+		wp2pcloudfuncs::set_operation( $operation );
+
+		return $operation;
 	}
 
 	/**
@@ -423,7 +489,8 @@ class WP2PcloudFileBackup {
 				}
 
 				if ( is_file( "$dir/$value" ) ) {
-					$result[] = "$dir/$value";
+					$result[]          = "$dir/$value";
+					$this->scan_bytes += (int) @filesize( "$dir/$value" ); // phpcs:ignore -- answered from the stat cache.
 					continue;
 				}
 				foreach ( self::find_all_files( "$dir/$value" ) as $val ) {
@@ -435,361 +502,6 @@ class WP2PcloudFileBackup {
 		}
 
 		return array();
-	}
-
-	/**
-	 * Create ZIP archive procedure.
-	 *
-	 * @param array $files Array of files to be added to the ZIP archive.
-	 * @param string $local_backup_dir Local backup directory.
-	 *
-	 * @return array
-	 * @throws WP2PcloudBackupException
-	 */
-	private function create_zip( array $files, string $local_backup_dir ): array {
-
-		wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='start_create_zip'>Starting with creating ZIP archive, please wait...</span>" );
-
-		$final_zip_files = array();
-
-		/**
-		 * STEP 2 -> we will archive the rest of the files.
-		 */
-
-		wp2pclouddebugger::log( 'ZIP state - start zipping the rest of the files!' );
-
-		$files_skipped  = array();
-		$num_files      = count( $files );
-		$actually_added = 0;
-
-		// Split archives when PHP memory climbs past the working budget. This budget is
-		// ALWAYS a positive number — see WP2PcloudFuncs::get_zip_memory_budget_mb(). Up to
-		// 2.0.6 an unlimited memory_limit (which we set ourselves in set_execution_limits)
-		// made this PHP_INT_MAX, disabling splitting entirely: the whole site went into one
-		// archive, built by a single save_as_file() that logged nothing for its entire
-		// duration and could not be survived on a memory-capped host.
-		$max_memory_allowed = WP2PcloudFuncs::get_zip_memory_budget_mb();
-
-		// Second, independent ceiling. Memory is a lagging indicator — ZipContainer holds a
-		// ZipEntry per file, so a site with very many small files accumulates entries far
-		// faster than it accumulates megabytes. Capping entries bounds both the per-archive
-		// flush time and the blast radius of a killed worker.
-		$max_entries_per_archive = (int) apply_filters( 'pcloud_zip_max_entries', 5000 );
-		if ( $max_entries_per_archive < 100 ) {
-			$max_entries_per_archive = 100;
-		}
-
-		// How often to emit a progress line. Doubles as the liveness heartbeat that the
-		// stuck-backup watchdog reads (see wp2pcl_zip_is_stalled).
-		$heartbeat_every = (int) apply_filters( 'pcloud_zip_heartbeat_entries', 250 );
-		if ( $heartbeat_every < 1 ) {
-			$heartbeat_every = 250;
-		}
-
-		$zip_started_at     = time();
-		$entries_in_current = 0;
-		$bytes_in_current   = 0;
-
-		wp2pclouddebugger::log(
-			'ZIP plan: ' . $num_files . ' files | split at ' . $max_memory_allowed . 'M or '
-			. $max_entries_per_archive . ' entries | heartbeat every ' . $heartbeat_every
-		);
-
-		if ( $num_files > 500000 ) {
-			wp2pcloudfuncs::set_stored_val( PCLOUD_MAX_NUM_FAILURES_NAME, 15000 );
-		} elseif ( $num_files > 100000 ) {
-			wp2pcloudfuncs::set_stored_val( PCLOUD_MAX_NUM_FAILURES_NAME, 6000 );
-		} elseif ( $num_files > 40000 ) {
-			wp2pcloudfuncs::set_stored_val( PCLOUD_MAX_NUM_FAILURES_NAME, 3000 );
-		} elseif ( $num_files > 10000 ) {
-			wp2pcloudfuncs::set_stored_val( PCLOUD_MAX_NUM_FAILURES_NAME, 1000 );
-		}
-
-		$zip = new ZipFile();
-
-		$archive_index     = 1;
-		$all_skipped_files = array();
-
-		foreach ( $files as $file ) {
-			if ( file_exists( $file ) && is_readable( $file ) ) {
-
-				$file_limit       = 3.6;
-				$file_limit_bytes = $file_limit * 1000 * 1000 * 1000; // 36000000... bytes
-
-				$file_size       = filesize( $file );
-				$file_path_short = str_replace( ABSPATH, '', $file );
-
-				if ( is_bool( $file_size ) ) {
-					$files_skipped[]     = $file_path_short . ' [ unknown size ]';
-					$all_skipped_files[] = $file_path_short . ' [ unknown size ]';
-					continue;
-				}
-
-				if ( intval( $file_size ) >= $file_limit_bytes ) {
-					$file_size = round( ( $file_size / 1000 / 1000 ), 2 );
-					if ( $file_size > 1000 ) {
-						$file_size = round( ( $file_size / 1000 ), 2 ) . ' Gb';
-					} else {
-						$file_size .= ' Mb';
-					}
-
-					$files_skipped[]     = $file_path_short . ' [ ' . $file_size . ' / ' . $file_limit . ' Gb ]';
-					$all_skipped_files[] = $file_path_short . ' [ ' . $file_size . ' / ' . $file_limit . ' Gb ]';
-					continue;
-				}
-
-				try {
-					$zip->add_file( $file, $file_path_short );
-					$actually_added ++;
-					$entries_in_current ++;
-					$bytes_in_current += intval( $file_size );
-				} catch ( Exception $e ) {
-					wp2pclouddebugger::log( 'ZIP - failed to add file! Error: ' . $e->getMessage() . ' file: ' . $file_path_short );
-				}
-
-				// Progress heartbeat. Before 2.0.7 this loop was completely silent, so a
-				// worker killed mid-ZIP left a debug log whose last line was "start zipping
-				// the rest of the files" — indistinguishable from a backup still running.
-				if ( 0 === ( $actually_added % $heartbeat_every ) ) {
-					self::zip_heartbeat( $actually_added, $num_files, $archive_index, $zip_started_at );
-				}
-
-				$current_mem_usage = floatval( ( memory_get_usage() / 1024 / 1024 ) );
-
-				$over_memory  = $current_mem_usage > $max_memory_allowed;
-				$over_entries = $entries_in_current >= $max_entries_per_archive;
-
-				if ( $over_memory || $over_entries ) {
-
-					wp2pclouddebugger::log(
-						'ZIP split triggered by ' . ( $over_memory ? 'memory' : 'entry count' )
-						. ' [ mem ' . round( $current_mem_usage, 2 ) . 'M / ' . $max_memory_allowed . 'M, '
-						. $entries_in_current . ' entries, ' . wp2pcloudfuncs::format_bytes( $bytes_in_current ) . ' raw ]'
-					);
-
-					try {
-
-						$archive_index_str = str_pad( $archive_index, 3, '0', STR_PAD_LEFT );
-						$final_zip_file    = $local_backup_dir . '/' . $archive_index_str . '_archive.zip';
-
-						// Refresh the liveness stamp on both sides of the write: compressing a
-						// full archive is the longest single operation in the phase and must
-						// not be mistaken for a dead worker.
-						self::zip_heartbeat( $actually_added, $num_files, $archive_index, $zip_started_at );
-
-						$save_started = time();
-
-						$zip->set_write_progress_callback( self::make_write_heartbeat( $archive_index, $actually_added, $num_files, $heartbeat_every ) );
-						$zip->save_as_file( $final_zip_file );
-						$zip->close();
-
-						$final_zip_files[] = $final_zip_file;
-
-						$size = wp2pcloudfuncs::format_bytes( filesize( $final_zip_file ) );
-
-						wp2pcloudlogger::info( "[ $archive_index ] <span class='pcl_transl' data-i10nk='backup_file_size'>Backup file size:</span> ( $size )" );
-						wp2pclouddebugger::log(
-							'ZIP File ' . $archive_index . ' successfully closed! [ ' . $size . ' ] '
-							. '( ' . $entries_in_current . ' entries in ' . ( time() - $save_started ) . 's write, '
-							. wp2pcloudfuncs::format_bytes( memory_get_peak_usage( true ) ) . ' peak )'
-						);
-
-						self::zip_heartbeat( $actually_added, $num_files, $archive_index, $zip_started_at );
-
-					} catch ( Exception $e ) {
-
-						wp2pcloudlogger::info( "Error: failed to create zip archive! Check the 'debug' info ( right/top ) button for more info!" );
-						wp2pclouddebugger::log( '--------- |||| -------- Failed to create ZIP file!' );
-						wp2pclouddebugger::log( '--------- |||| -------- Error: ' . $e->getMessage() );
-
-						throw new WP2PcloudBackupException( 'create_zip() save_as_file failed: ' . $e->getMessage(), 0, $e );
-					}
-
-					$archive_index++;
-
-					$entries_in_current = 0;
-					$bytes_in_current   = 0;
-
-					$zip = null;
-
-					sleep( 2 );
-
-					$zip = new ZipFile();
-				}
-			}
-		}
-
-		if ( count( $all_skipped_files ) > 0 ) {
-			foreach ( $all_skipped_files as $file ) {
-				wp2pcloudlogger::notification( $file . ' was not added to the archive because of size or permissions!' );
-			}
-		}
-
-		try {
-
-			$archive_index_str = str_pad( $archive_index, 3, '0', STR_PAD_LEFT );
-			$final_zip_file    = $local_backup_dir . '/' . $archive_index_str . '_archive.zip';
-
-			self::zip_heartbeat( $actually_added, $num_files, $archive_index, $zip_started_at );
-
-			$save_started = time();
-
-			$zip->set_write_progress_callback( self::make_write_heartbeat( $archive_index, $actually_added, $num_files, $heartbeat_every ) );
-			$zip->save_as_file( $final_zip_file );
-			$zip->close();
-
-			$final_zip_files[] = $final_zip_file;
-
-			$size = wp2pcloudfuncs::format_bytes( filesize( $final_zip_file ) );
-
-			wp2pcloudlogger::info( "[ $archive_index ] <span class='pcl_transl' data-i10nk='backup_file_size'>Backup file size:</span> ( $size )" );
-			wp2pclouddebugger::log(
-				'ZIP File ' . $archive_index . ' successfully closed! [ ' . $size . ' ] '
-				. '( ' . $entries_in_current . ' entries in ' . ( time() - $save_started ) . 's write, '
-				. wp2pcloudfuncs::format_bytes( memory_get_peak_usage( true ) ) . ' peak )'
-			);
-
-		} catch ( Exception $e ) {
-
-			wp2pcloudlogger::info( "Error: failed to create zip archive! Check the 'debug' info ( right/top ) button for more info!" );
-			wp2pclouddebugger::log( '--------- |||| -------- Failed to create ZIP file!' );
-			wp2pclouddebugger::log( '--------- |||| -------- Error:' );
-			wp2pclouddebugger::log( $e->getMessage() );
-		}
-
-		$zip = null;
-
-		wp2pclouddebugger::log(
-			'ZIP entries added [ ' . $actually_added . ' from ' . $num_files . ' ] in '
-			. count( $final_zip_files ) . ' archive(s), ' . ( time() - $zip_started_at ) . 's total, '
-			. wp2pcloudfuncs::format_bytes( memory_get_peak_usage( true ) ) . ' peak memory'
-		);
-
-		$num_skipped = count( $files_skipped );
-
-		if ( $num_skipped > 0 ) {
-
-			if ( $num_skipped > 50 ) {
-				$files_skipped   = array_slice( $files_skipped, 0, 50 );
-				$files_skipped[] = ' ... + ' . ( 50 - $num_skipped ) . ' entries';
-			}
-
-			$files_skipped_list = implode( '<br>', $files_skipped );
-			wp2pcloudlogger::info( "<span style='color: red' class='pcl_transl' data-i10nk='error'>ERROR</span>: " . $num_skipped . " <span class='pcl_transl' data-i10nk='n_files_not_added_2_archive'>was not added to the archive, check the debug log for more details!</span>" );
-			wp2pclouddebugger::log( "<span style='color: red'>ERROR:</span> files been skipped:" );
-			wp2pclouddebugger::log( $files_skipped_list );
-		}
-
-		wp2pclouddebugger::log( 'ZIP archive - filling-up and closing' );
-
-		return $final_zip_files;
-	}
-
-	/**
-	 * Emit a ZIP-phase progress heartbeat.
-	 *
-	 * Two jobs. First, it writes a progress line to the debug log so the phase is no
-	 * longer a silent black box — before 2.0.7 nothing at all was logged between
-	 * "start zipping the rest of the files" and the first closed archive, so a worker
-	 * killed by an fpm timeout or the OOM killer produced a log that looked identical
-	 * to one still running. Second, it stamps `zip_heartbeat` into the operation state,
-	 * which is the liveness signal the stalled-backup watchdog reads
-	 * (see wp2pcl_zip_is_stalled() in the main plugin file).
-	 *
-	 * @param int $done          Entries added so far.
-	 * @param int $total         Total candidate files.
-	 * @param int $archive_index Archive currently being filled (1-based).
-	 * @param int $started_at    Unix time the ZIP phase began.
-	 *
-	 * @return void
-	 */
-	private static function zip_heartbeat( int $done, int $total, int $archive_index, int $started_at ): void {
-
-		static $beats = 0;
-
-		$beats ++;
-
-		$elapsed = time() - $started_at;
-		$percent = ( $total > 0 ) ? round( ( $done / $total ) * 100, 1 ) : 0.0;
-
-		wp2pclouddebugger::log(
-			'ZIP progress: ' . $done . '/' . $total . ' (' . $percent . '%) | archive #'
-			. $archive_index . ' | ' . $elapsed . 's elapsed'
-		);
-
-		self::stamp_zip_liveness( $done, $total );
-
-		// The user-facing log is capped at 20 KB, so it gets a much coarser cadence than
-		// the debug log — enough to show the backup is alive, not enough to flood it.
-		if ( 0 === ( $beats % 10 ) ) {
-			wp2pcloudlogger::info(
-				"<span class='pcl_transl' data-i10nk='zip_progress'>Compressing files</span>: "
-				. $done . '/' . $total . ' (' . $percent . '%)'
-			);
-		}
-	}
-
-	/**
-	 * Stamp the watchdog's liveness signal into the operation row.
-	 *
-	 * Kept in the operation row so any other request (browser poll or cron tick) can
-	 * tell a working backup from a dead one — see wp2pcl_zip_is_stalled().
-	 *
-	 * @param int $done  Entries added so far.
-	 * @param int $total Total candidate files.
-	 *
-	 * @return void
-	 */
-	private static function stamp_zip_liveness( int $done, int $total ): void {
-
-		$operation = wp2pcloudfuncs::get_operation();
-
-		if ( isset( $operation['operation'] ) && 'upload' === $operation['operation'] ) {
-			$operation['zip_heartbeat'] = time();
-			$operation['zip_done']      = $done;
-			$operation['zip_total']     = $total;
-			wp2pcloudfuncs::set_operation( $operation );
-		}
-	}
-
-	/**
-	 * Build the progress callback used while one archive is written to disk.
-	 *
-	 * save_as_file() is the longest single call of the ZIP phase — adding entries only
-	 * records them, the actual reading/compressing/writing of every byte happens here.
-	 * Up to 2.0.9 it ran without a single log line or liveness stamp, so a worker killed
-	 * mid-write left no trace of how far it got. The callback logs and stamps every
-	 * $every entries or every 15 seconds, whichever comes first.
-	 *
-	 * @param int $archive_index Archive being written (1-based).
-	 * @param int $done          Entries added in the ZIP phase so far (for the stamp).
-	 * @param int $total         Total candidate files (for the stamp).
-	 * @param int $every         Entry interval between beats.
-	 *
-	 * @return callable
-	 */
-	private static function make_write_heartbeat( int $archive_index, int $done, int $total, int $every ): callable {
-
-		$started_at = time();
-		$last_beat  = $started_at;
-
-		return static function ( int $written, int $entries, int $bytes ) use ( $archive_index, $done, $total, $every, $started_at, &$last_beat ): void {
-
-			$now = time();
-
-			if ( $written < $entries && 0 !== ( $written % $every ) && ( $now - $last_beat ) < 15 ) {
-				return;
-			}
-
-			$last_beat = $now;
-
-			wp2pclouddebugger::log(
-				'ZIP write: archive #' . $archive_index . ' | ' . $written . '/' . $entries . ' entries | '
-				. wp2pcloudfuncs::format_bytes( $bytes ) . ' written | ' . ( $now - $started_at ) . 's'
-			);
-
-			self::stamp_zip_liveness( $done, $total );
-		};
 	}
 
 	/**
@@ -983,8 +695,7 @@ class WP2PcloudFileBackup {
 			wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='invalid_file_provided'>Invalid file provided!</span>" );
 			wp2pclouddebugger::log( 'upload_chunk() - Invalid file provided! [ ' . $path . ' ]' );
 
-			// Advance past this file so the state machine moves on to the next one.
-			return intval( $uploadoffset + $this->part_size );
+			return $uploadoffset; // No progress; the next step ends the backup.
 		}
 
 		$filesize = abs( filesize( $path ) );
@@ -1073,7 +784,7 @@ class WP2PcloudFileBackup {
 			wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='invalid_file_provided'>Invalid file provided!</span>" );
 			wp2pclouddebugger::log( 'upload() -> Invalid file provided!' );
 
-			return intval( $uploadoffset + $this->part_size );
+			return $uploadoffset; // No progress; the next step ends the backup.
 		}
 
 		$filesize = abs( filesize( $path ) );
@@ -1325,16 +1036,19 @@ class WP2PcloudFileBackup {
 	}
 
 	/**
-	 * After successfully upload - we need to call "save" procedure.
+	 * Turn a finished upload into a file in the backup folder.
 	 *
-	 * @param int    $upload_id pCloud Upload ID.
-	 * @param string $name File name to save.
-	 * @param int    $folder_id pCloud Folder ID.
+	 * Up to 2.0.12 the answer was not looked at: a refused save still counted as a saved archive.
+	 *
+	 * @param int    $upload_id pCloud upload ID.
+	 * @param string $name      File name.
+	 * @param int    $folder_id pCloud folder ID.
+	 * @param int    $size      Size of the local archive.
 	 *
 	 * @return void
-	 * @throws Exception Standart Exception can be thrown.
+	 * @throws WP2PcloudBackupException When the file is not in the folder with the right size.
 	 */
-	public function save( int $upload_id, string $name, int $folder_id ): void {
+	public function save( int $upload_id, string $name, int $folder_id, int $size ): void {
 
 		$get_params = array(
 			'uploadid'     => $upload_id,
@@ -1344,20 +1058,49 @@ class WP2PcloudFileBackup {
 		);
 
 		$api_response = wp_remote_get( $this->apiep . '/upload_save?' . http_build_query( $get_params ) );
-		if ( is_array( $api_response ) && ! is_wp_error( $api_response ) ) {
-			$response_raw = wp_remote_retrieve_body( $api_response );
-			if ( is_string( $response_raw ) && ! is_wp_error( $response_raw ) ) {
-				wp2pclouddebugger::log( 'save() - File remotelly saved ! [ uplid: ' . $upload_id . ', name: ' . $name . ', fldid: ' . $folder_id . ' ]' );
-			} else {
-				wp2pclouddebugger::log( 'save() - no response body detected!' );
-			}
+		if ( is_wp_error( $api_response ) ) {
+			$error = $api_response->get_error_message();
 		} else {
-			$error = '';
-			if ( is_wp_error( $api_response ) ) {
-				$error = $api_response->get_error_message();
+			$reply = json_decode( (string) wp_remote_retrieve_body( $api_response ) );
+			if ( is_object( $reply ) && isset( $reply->result ) && 0 === intval( $reply->result ) ) {
+				$saved = isset( $reply->metadata->size ) ? intval( $reply->metadata->size ) : $size;
+				$error = $saved === $size ? '' : 'saved with ' . $saved . ' bytes instead of ' . $size;
+			} else {
+				$error = is_object( $reply ) && isset( $reply->result )
+					? 'pCloud result=' . intval( $reply->result ) . ' ' . sanitize_text_field( (string) ( $reply->error ?? '' ) )
+					: 'unreadable answer';
 			}
-			wp2pclouddebugger::log( 'save() - api call failed ! [ ' . $error . ' ]' );
 		}
+
+		// An earlier save may have worked although its answer was lost; the upload is then gone.
+		if ( '' !== $error && ! $this->is_saved( $name, $folder_id, $size ) ) {
+			wp2pclouddebugger::log( 'save() - failed ! [ uplid: ' . $upload_id . ', name: ' . $name . ', fldid: ' . $folder_id . ', err: ' . $error . ' ]' );
+			throw new WP2PcloudBackupException( 'pCloud did not save ' . $name . ': ' . $error ); // phpcs:ignore
+		}
+
+		wp2pclouddebugger::log( 'save() - File remotelly saved ! [ uplid: ' . $upload_id . ', name: ' . $name . ', fldid: ' . $folder_id . ' ]' );
+	}
+
+	/**
+	 * Is a file with this name and size in the pCloud folder?
+	 *
+	 * @param string $name      File name.
+	 * @param int    $folder_id pCloud folder ID.
+	 * @param int    $size      Expected size.
+	 *
+	 * @return bool
+	 */
+	private function is_saved( string $name, int $folder_id, int $size ): bool {
+
+		$reply = json_decode( (string) wp_remote_retrieve_body( wp_remote_get( $this->apiep . '/listfolder?folderid=' . $folder_id . '&access_token=' . rawurlencode( $this->authkey ) ) ) );
+
+		foreach ( $reply->metadata->contents ?? array() as $item ) {
+			if ( $name === ( $item->name ?? '' ) && $size === intval( $item->size ?? -1 ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**

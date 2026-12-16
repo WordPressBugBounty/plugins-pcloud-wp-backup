@@ -128,66 +128,87 @@ class WP2PcloudFileRestore {
 	}
 
 	/**
-	 * Extract the archive
+	 * Can this downloaded archive be restored? Asked for all of them before anything is changed.
 	 *
-	 * @param string $archive_file Output archive file.
-	 * @return void
+	 * @param string $archive_file Archive path.
+	 * @param int    $size         Its size on pCloud.
+	 *
+	 * @return string The problem, or an empty string.
 	 */
-	public function extract( string $archive_file ): void {
+	public function archive_problem( string $archive_file, int $size ): string {
+
+		clearstatcache( true, $archive_file );
+
+		$name = basename( $archive_file );
+		$have = is_file( $archive_file ) ? (int) filesize( $archive_file ) : 0;
+		if ( $have < 1 || $have !== $size ) {
+			return $name . ' is incomplete ( ' . $have . ' of ' . $size . ' bytes )';
+		}
 
 		$zip = new ZipArchive();
 		$res = $zip->open( $archive_file );
-
-		if ( true === $res ) {
-
-			// Single call extracts all entries in one pass. Previously we looped calling
-			// extractTo($target, [$one_name]) per entry, which forced a central-directory
-			// re-scan on every iteration and made large-archive restores effectively hang.
-			$ok = $zip->extractTo( rtrim( ABSPATH, '/' ) );
-			$zip->close();
-
-			if ( $ok ) {
-				wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='zip_file_extracted'>ZIP file ( archive ), successfully extracted!</span>" );
-				wp2pclouddebugger::log( 'restore->extract() - ZIP file ( archive ), successfully extracted!' );
-			} else {
-				wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='zip_file_extract_fail'>Failed to extract the archive, check the ZIP file for issues!</span>" );
-				wp2pclouddebugger::log( 'restore->extract() - extractTo() returned false for ' . $archive_file );
-			}
-
-			return;
+		if ( true !== $res ) {
+			return $name . ' is damaged and cannot be opened ( ZIP error ' . intval( $res ) . ' )';
 		}
+		$entries = $zip->numFiles; // phpcs:ignore
+		$zip->close();
 
-		wp2pcloudlogger::info( '<span>' . esc_html( $archive_file ) . '</span>' );
-		wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='zip_file_extract_fail'>Failed to extract the archive, check the ZIP file for issues!</span>" );
+		return $entries > 0 ? '' : $name . ' is empty';
+	}
 
-		$zip_file_functions_errors = array(
-			0                        => 'OK',
-			ZIPARCHIVE::ER_EXISTS    => 'File already exists.',
-			ZIPARCHIVE::ER_INCONS    => 'Zip archive inconsistent.',
-			ZIPARCHIVE::ER_INVAL     => 'Invalid argument.',
-			ZIPARCHIVE::ER_MEMORY    => 'Malloc failure.',
-			ZIPARCHIVE::ER_NOENT     => 'No such file.',
-			ZIPARCHIVE::ER_NOZIP     => 'Not a zip archive.',
-			ZIPARCHIVE::ER_OPEN      => 'Can not open file.',
-			ZIPARCHIVE::ER_READ      => 'Read error.',
-			ZIPARCHIVE::ER_SEEK      => 'Seek error.',
-			ZIPARCHIVE::ER_MULTIDISK => 'Multi-disk zip archives not supported.',
+	/**
+	 * One step of the `extract` state: unpack for about $budget seconds, or move the unpacked
+	 * files into place. The position is kept in $operation['unzip'].
+	 *
+	 * @param array $operation Operation row.
+	 * @param float $budget    Seconds to work.
+	 *
+	 * @return array The operation row as it was saved.
+	 * @throws WP2PcloudRestoreException When the restore cannot go on; the site is unchanged.
+	 */
+	public function extract_step( array $operation, float $budget ): array {
+
+		$save = static function ( array $state ) use ( &$operation ): void {
+			$before             = $operation['unzip'] ?? array();
+			$operation['unzip'] = $state;
+
+			if ( $state['kills'] > intval( $before['kills'] ?? 0 ) ) {
+				WP2PcloudServerCheck::record_kill( $state['last_lived'] );
+			}
+			for ( $i = intval( $before['archive'] ?? 0 ); $i < $state['archive']; $i++ ) {
+				wp2pcloudlogger::info( '[ ' . ( $i + 1 ) . " ] <span class='pcl_transl' data-i10nk='zip_file_extracted'>ZIP file ( archive ), successfully extracted!</span>" );
+			}
+			if ( 'place' === $state['phase'] && 'unpack' === ( $before['phase'] ?? '' ) ) {
+				wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='restore_placing'>All archives are unpacked. Replacing the files of the website now, please do not close this page...</span>" );
+			}
+			wp2pcloudfuncs::set_operation( $operation );
+		};
+
+		$unzip = new WP2PcloudResumableUnzip(
+			$this->restore_path,
+			ABSPATH,
+			static function ( string $line ): void {
+				wp2pclouddebugger::log( esc_html( $line ) );
+			},
+			$save
 		);
 
-		if ( is_int( $res ) && isset( $zip_file_functions_errors[ $res ] ) ) {
-			wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='zip_error'>ZIP Error</span>: " . $zip_file_functions_errors[ $res ] );
-			wp2pclouddebugger::log( 'restore->extract() - ZIP Error: ' . $zip_file_functions_errors[ $res ] );
-		} else {
-			wp2pclouddebugger::log( 'restore->extract() - open failed with code ' . var_export( $res, true ) );
+		if ( empty( $operation['unzip'] ) ) {
+			$archives           = json_decode( $operation['archives'], true );
+			$operation['unzip'] = $unzip->prepare( array_column( is_array( $archives ) ? $archives : array(), 'name' ) );
 		}
+
+		$unzip->step( $operation['unzip'], $budget );
+
+		return $operation;
 	}
 
 	/**
 	 * Restore the database archive
 	 *
-	 * @return void
+	 * @return string What went wrong, or an empty string.
 	 */
-	public function restore_db(): void {
+	public function restore_db(): string {
 
 		global $wp_filesystem, $wpdb;
 
@@ -199,7 +220,7 @@ class WP2PcloudFileRestore {
 				// "Backup - restored!" while the database had not been touched.
 				wp2pcloudlogger::info( "<span style='color: red' class='pcl_transl' data-i10nk='db_dump_not_found'>Database NOT restored: backup.sql was not found in the downloaded archives.</span>" );
 				wp2pclouddebugger::log( 'restore->restore_db() - Failed to restore Database, backup.sql not found in the archive!' );
-				return;
+				return 'the database was not restored, backup.sql is missing';
 			}
 		}
 
@@ -213,6 +234,7 @@ class WP2PcloudFileRestore {
 		wp2pclouddebugger::log( 'restore->restore_db() - file: ' . $sql );
 
 		$q_ex_num = 0;
+		$q_failed = 0;
 
 		$db = null;
 
@@ -269,7 +291,7 @@ class WP2PcloudFileRestore {
 				$in_double = false;
 				$escaped   = false;
 
-				$flush = static function ( string $stmt ) use ( &$q_ex_num, $db ) {
+				$flush = static function ( string $stmt ) use ( &$q_ex_num, &$q_failed, $db ) {
 					$stmt = trim( $stmt );
 					if ( '' === $stmt || ';' === $stmt ) {
 						return;
@@ -288,6 +310,7 @@ class WP2PcloudFileRestore {
 						$db->exec( $stmt );
 						$q_ex_num++;
 					} catch ( PDOException $e ) {
+						$q_failed++;
 						$short = substr( $stmt, 0, 120 );
 						wp2pclouddebugger::log( 'restore->restore_db() - stmt failed: ' . $short . ' | ' . $e->getMessage() );
 						wp2pcloudlogger::info( 'Failed to execute database query: ' . $e->getMessage() );
@@ -376,6 +399,12 @@ class WP2PcloudFileRestore {
 		} else {
 			wp2pclouddebugger::log( 'restore->restore_db() - Failed to remove the backup.sql file!' );
 		}
+
+		if ( $q_ex_num <= 3 ) {
+			return 'the database was not restored';
+		}
+
+		return $q_failed > 0 ? $q_failed . ' database queries failed' : '';
 	}
 
 	/**

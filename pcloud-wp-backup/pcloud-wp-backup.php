@@ -9,7 +9,7 @@
  * Plugin URI: https://www.pcloud.com
  * Summary: pCloud WP Backup plugin
  * Description: pCloud WP Backup has been created to make instant backups of your blog and its data, regularly.
- * Version: 2.0.12
+ * Version: 2.0.13
  * Requires PHP: 8.0
  * Author: pCloud
  * URI: https://www.pcloud.com
@@ -26,9 +26,13 @@ use Pcloud\Classes\wp2pcloudfilebackup;
 use Pcloud\Classes\wp2pcloudfilerestore;
 use Pcloud\Classes\wp2pcloudfuncs;
 use Pcloud\Classes\wp2pcloudlogger;
+use Pcloud\Classes\WP2PcloudBackupException;
 use Pcloud\Classes\WP2PcloudNotifier;
 use Pcloud\Classes\WP2PcloudRatingPrompt;
+use Pcloud\Classes\WP2PcloudRestoreException;
+use Pcloud\Classes\WP2PcloudServerCheck;
 use Pcloud\Classes\WP2PcloudUploadException;
+use Pcloud\Classes\WP2PcloudZipAbortedException;
 
 require plugin_dir_path( __FILE__ ) . 'Pcloud/class-autoloader.php';
 
@@ -78,6 +82,10 @@ if ( ! defined( 'PCLOUD_NOTIFY_ON_SUCCESS' ) ) {
 if ( ! defined( 'PCLOUD_OPERATION' ) ) {
 	define( 'PCLOUD_OPERATION', 'wp2pcl_operation' );
 }
+// v2.0.13 — what earlier backups and restores taught us about this server, see WP2PcloudServerCheck.
+if ( ! defined( 'PCLOUD_SERVER_FACTS' ) ) {
+	define( 'PCLOUD_SERVER_FACTS', 'wp2pcl_server_facts' );
+}
 if ( ! defined( 'PCLOUD_HAS_ACTIVITY' ) ) {
 	define( 'PCLOUD_HAS_ACTIVITY', 'wp2pcl_has_activity' );
 }
@@ -124,7 +132,7 @@ if ( ! defined( 'PCLOUD_PLUGIN_MIN_PHP_VERSION' ) ) {
 if ( ! defined( 'PCLOUD_PLUGIN_VERSION' ) ) {
 	// Single source of truth for the running version: drives the upgrade routine and the
 	// cache-busting `ver` on our JS/CSS. Keep in sync with the `Version:` header above.
-	define( 'PCLOUD_PLUGIN_VERSION', '2.0.12' );
+	define( 'PCLOUD_PLUGIN_VERSION', '2.0.13' );
 }
 
 // The maximum number of failures allowed.
@@ -225,10 +233,7 @@ function wp2pcl_ajax_process_request(): void {
 	try {
 		wp2pcl_ajax_process_request_inner();
 	} catch ( \Pcloud\Classes\WP2PcloudBackupException $e ) {
-		wp2pclouddebugger::log( 'ajax: backup exception caught: ' . $e->getMessage() );
-		wp2pcloudfuncs::set_operation();
-		wp2pcloudfuncs::set_stored_val( PCLOUD_HAS_ACTIVITY, '0' );
-		WP2PcloudNotifier::backup_failed( $e->getMessage() );
+		wp2pcl_backup_aborted( array( 'mode' => 'manual' ), $e->getMessage() );
 		echo wp_json_encode( array(
 			'status'   => 90,
 			'message'  => 'Backup failed: ' . $e->getMessage(),
@@ -769,12 +774,6 @@ function wp2pcl_ajax_process_request_inner(): void {
 
 	} elseif ( 'restore_archive' === $m ) {
 
-		wp2pclouddebugger::generate_new( 'restore_archive at: ' . gmdate( 'Y-m-d H:i:s' ) );
-
-		$memlimit    = ( defined( 'WP_MEMORY_LIMIT' ) ? WP_MEMORY_LIMIT : '---' );
-		$memlimitini = ini_get( 'memory_limit' );
-		wp2pclouddebugger::log( 'Memory limits: ' . $memlimit . ' / ' . $memlimitini );
-
 		if ( ! isset( $_POST['wp2pcl_nonce'] ) || ! wp_verify_nonce( sanitize_key( $_POST['wp2pcl_nonce'] ) ) ) {
 
 			$result['status']   = 15;
@@ -800,6 +799,26 @@ function wp2pcl_ajax_process_request_inner(): void {
 
 			return;
 		}
+
+		// A restore whose download is stuck may be started again; one that is already changing the
+		// site, or a running backup, must not be replaced.
+		$running = wp2pcloudfuncs::get_operation();
+		if ( ( 'upload' === ( $running['operation'] ?? '' ) && ! wp2pcl_zip_is_stalled( $running ) )
+			|| ( 'download' === ( $running['operation'] ?? '' ) && in_array( $running['state'] ?? '', array( 'extract', 'restoredb', 'cleanup' ), true ) ) ) {
+			$result['status']   = 90;
+			$result['msg']      = '<p>Another backup or restore is already running.</p>';
+			$result['sitename'] = $sitename;
+
+			echo wp_json_encode( $result );
+
+			return;
+		}
+
+		wp2pclouddebugger::generate_new( 'restore_archive at: ' . gmdate( 'Y-m-d H:i:s' ) );
+
+		$memlimit    = ( defined( 'WP_MEMORY_LIMIT' ) ? WP_MEMORY_LIMIT : '---' );
+		$memlimitini = ini_get( 'memory_limit' );
+		wp2pclouddebugger::log( 'Memory limits: ' . $memlimit . ' / ' . $memlimitini );
 
 		wp2pcloudfuncs::set_execution_limits();
 
@@ -965,6 +984,7 @@ function wp2pcl_ajax_process_request_inner(): void {
 		// of only moving one chunk per 2-minute cron tick.
 
 		$poll_can_advance = in_array( $op_state, array(
+			'zipping',          // bounded step, see wp2pcl_zip_step_seconds()
 			'ready_to_push',
 			'uploading_chunks',
 			'init',             // download init (trivial state transition)
@@ -998,6 +1018,19 @@ function wp2pcl_ajax_process_request_inner(): void {
 		} elseif ( ( 'upload' === $op_type || 'download' === $op_type ) && $poll_can_advance ) {
 			$proc   = wp2pcl_event_processor();
 			$result = $proc['result'];
+
+			// Also when another worker is doing the archiving right now (`busy`).
+			if ( 'zipping' === $op_state && intval( $operation['zip_total'] ?? 0 ) > 0 ) {
+				$zip_op              = ( 'zipping' === ( $proc['operation']['state'] ?? '' ) ) ? $proc['operation'] : $operation;
+				$result['perc']      = round( min( 100, 100 * intval( $zip_op['zip_done'] ?? 0 ) / intval( $zip_op['zip_total'] ) ), 2 );
+				$result['sizefancy'] = intval( $zip_op['zip_done'] ?? 0 ) . ' / ' . intval( $zip_op['zip_total'] );
+			}
+
+			$unzip = $proc['operation']['unzip'] ?? ( $operation['unzip'] ?? array() );
+			if ( 'extract' === $op_state && intval( $unzip['bytes_total'] ?? 0 ) > 0 ) {
+				$result['perc']      = round( min( 100, 100 * intval( $unzip['bytes'] ) / intval( $unzip['bytes_total'] ) ), 2 );
+				$result['sizefancy'] = wp2pcloudfuncs::format_bytes( intval( $unzip['bytes'] ) ) . ' / ' . wp2pcloudfuncs::format_bytes( intval( $unzip['bytes_total'] ) );
+			}
 		}
 
 		$result['hasactivity'] = wp2pcloudfuncs::get_stored_val( PCLOUD_HAS_ACTIVITY, '0' );
@@ -1019,6 +1052,9 @@ function wp2pcl_ajax_process_request_inner(): void {
 		if ( isset( $operation['mode'] ) && 'nothing' !== $operation['mode'] ) {
 			$result['operation'] = $operation;
 		}
+
+		// What to expect from this server, before and during the work.
+		$result['notices'] = WP2PcloudServerCheck::notices( wp2pcloudfuncs::get_operation() );
 
 		// Auto-mode backups now show the same progress bar as manual. Previously
 		// the percentage was stripped here, leaving no visible indication that an
@@ -1054,6 +1090,18 @@ function wp2pcl_ajax_process_request_inner(): void {
 			return;
 		}
 
+		// Before anything is touched: starting empties the working directory and both logs, which
+		// belong to the running operation. The button is only disabled on pages that know about it.
+		if ( ! wp2pcl_claim_backup_start() ) {
+			$result['status']   = 90;
+			$result['msg']      = '<p>Another backup or restore is already running.</p>';
+			$result['sitename'] = $sitename;
+
+			echo wp_json_encode( $result );
+
+			return;
+		}
+
 		wp2pcloudfuncs::set_stored_val( PCLOUD_LAST_BACKUPDT, time() );
 		wp2pcloudfuncs::set_stored_val( PCLOUD_HAS_ACTIVITY, '1' );
 
@@ -1079,10 +1127,99 @@ function wp2pcl_ajax_process_request_inner(): void {
 
 
 /**
- * Detect a backup whose worker died during the ZIP phase, and clear it.
+ * The operation row as it is in the database now.
  *
- * The `preparing` state is produced by WP2PcloudFileBackup::start(), which builds the
- * archives synchronously inside whichever request triggered the backup. If that worker
+ * get_option() answers from a copy made earlier in the same request. A worker that has just got the
+ * lock would act on the state from before the previous worker's last step: upload an archive that
+ * is finished and gone, and report a completed backup as failed (wp.cincev.com, 2026-12-15).
+ * The logs are refreshed too, or this worker would write back its old copy of them.
+ *
+ * @return array
+ */
+function wp2pcl_fresh_operation(): array {
+	foreach ( array( PCLOUD_OPERATION, PCLOUD_ASYNC_UPDATE_VAL, PCLOUD_LOG, PCLOUD_DBG_LOG, PCLOUD_HAS_ACTIVITY, PCLOUD_LAST_BACKUPDT, 'alloptions' ) as $key ) {
+		wp_cache_delete( $key, 'options' );
+	}
+	return wp2pcloudfuncs::get_operation();
+}
+
+
+/**
+ * Take the lock that covers the start of a backup and the database part of a restore, until this request's database connection closes.
+ *
+ * @return bool False when another request holds it. True as well where GET_LOCK() is unavailable.
+ */
+function wp2pcl_lock_start(): bool {
+	global $wpdb;
+	$lock = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK( %s, 0 )', 'wp2pcl_start_' . md5( DB_NAME . '|' . $wpdb->prefix ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+	return '0' !== (string) $lock;
+}
+
+
+/**
+ * May a manual backup start now? Only while no other backup or restore is running.
+ *
+ * The lock covers the database dump, during which the operation row still says "nothing"; it is
+ * released when the request's database connection closes. Without GET_LOCK() the row alone decides.
+ *
+ * @return bool
+ */
+function wp2pcl_claim_backup_start(): bool {
+
+	if ( ! wp2pcl_lock_start() ) {
+		wp2pclouddebugger::log( 'start_backup refused: another backup is being started right now' );
+		return false;
+	}
+
+	$operation = wp2pcl_fresh_operation();
+
+	if ( 'nothing' === ( $operation['operation'] ?? 'nothing' ) || wp2pcl_zip_is_stalled( $operation ) ) {
+		return true;
+	}
+
+	wp2pclouddebugger::log( 'start_backup refused: "' . $operation['operation'] . '" is running, state "' . ( $operation['state'] ?? '?' ) . '"' );
+
+	return false;
+}
+
+
+/**
+ * Is the archive about to be uploaded still the one that was created?
+ *
+ * Up to 2.0.12 a missing archive was skipped and the backup still reported as completed.
+ *
+ * @param string $path      Archive path.
+ * @param array  $operation Operation row; `upload_sizes` is absent in backups started by older versions.
+ *
+ * @return string The problem, or an empty string.
+ */
+function wp2pcl_archive_problem( string $path, array $operation ): string {
+
+	clearstatcache( true, $path );
+
+	$name = basename( $path );
+	if ( ! is_file( $path ) || ! is_readable( $path ) ) {
+		return 'the archive ' . $name . ' disappeared from the working directory before it was uploaded';
+	}
+
+	$size     = (int) filesize( $path );
+	$sizes    = json_decode( (string) ( $operation['upload_sizes'] ?? '' ), true );
+	$expected = intval( $sizes[ $name ] ?? $size );
+	if ( $size < 1 || $size !== $expected ) {
+		return 'the archive ' . $name . ' changed before it was uploaded ( ' . $size . ' bytes instead of ' . $expected . ' )';
+	}
+
+	return '';
+}
+
+
+/**
+ * Detect a backup whose worker died while preparing the archives, and clear it.
+ *
+ * The `preparing` state is produced by WP2PcloudFileBackup::start(), which dumps the database
+ * and lists the site files inside whichever request triggered the backup (up to 2.0.12 it also
+ * built every archive; that is now the resumable `zipping` state, where a dead worker is simply
+ * replaced by the next step, see wp2pcl_zip_step_is_hung()). If that worker
  * is killed — php-fpm `request_terminate_timeout` (which set_time_limit(0) does not
  * override), a gateway timeout, or the container OOM killer — no PHP error is raised
  * and no code runs to reset the state. Before 2.0.7 the result was a permanently frozen
@@ -1090,8 +1227,7 @@ function wp2pcl_ajax_process_request_inner(): void {
  * the cron's in-progress override only applies to `mode = auto`, so a manual backup sat
  * in `preparing` until the failure counter aged out — days, at a 2-minute tick.
  *
- * Liveness comes from `zip_heartbeat`, refreshed every N entries and on both sides of
- * every archive write by WP2PcloudFileBackup::zip_heartbeat().
+ * Liveness comes from `zip_heartbeat` / `preparing_since` and the archive files themselves.
  *
  * @param array $operation Current operation state.
  *
@@ -1162,6 +1298,62 @@ function wp2pcl_zip_is_stalled( array $operation ): bool {
 		return false;
 	}
 
+	wp2pcl_declare_stalled( $operation, $silent_for, $timeout );
+
+	return true;
+}
+
+
+/**
+ * Detect a `zipping` step that holds the lock but has stopped working (e.g. blocked on a dead
+ * network drive), and clear the backup. Call only when the lock turned out to be taken.
+ *
+ * A step that merely died releases the lock and is resumed, however long ago that was.
+ *
+ * @param array $operation Current operation state.
+ *
+ * @return bool True if the backup was found hung and has been reset.
+ */
+function wp2pcl_zip_step_is_hung( array $operation ): bool {
+
+	$timeout = max( 300, intval( apply_filters( 'pcloud_zip_stall_timeout', 1200 ) ) );
+	$is_old  = static function ( array $op ) use ( $timeout ): bool {
+		return 'upload' === ( $op['operation'] ?? '' ) && 'zipping' === ( $op['state'] ?? '' )
+			&& time() - intval( $op['zip_heartbeat'] ?? 0 ) > $timeout;
+	};
+
+	if ( ! $is_old( $operation ) ) {
+		return false;
+	}
+
+	// The lock may have been taken a moment ago by a step resuming an old backup: give it
+	// time to report, then look at what is really in the database.
+	sleep( 3 );
+	$operation = wp2pcl_fresh_operation();
+	if ( ! $is_old( $operation ) ) {
+		return false;
+	}
+
+	// Removing the working files also makes the hung worker give up should it ever wake up.
+	( new wp2pcloudfilebackup( __DIR__ ) )->clear_all_tmp_files();
+
+	wp2pcl_declare_stalled( $operation, time() - intval( $operation['zip_heartbeat'] ?? 0 ), $timeout );
+
+	return true;
+}
+
+
+/**
+ * Reset a stalled backup and tell the site owner.
+ *
+ * @param array $operation  Operation row.
+ * @param int   $silent_for Seconds without a sign of life.
+ * @param int   $timeout    The limit that was exceeded.
+ *
+ * @return void
+ */
+function wp2pcl_declare_stalled( array $operation, int $silent_for, int $timeout ): void {
+
 	$sapi = php_sapi_name();
 
 	wp2pclouddebugger::log(
@@ -1186,12 +1378,94 @@ function wp2pcl_zip_is_stalled( array $operation ): bool {
 		);
 	}
 
-	wp2pcloudfuncs::set_operation();
-	wp2pcloudfuncs::set_stored_val( PCLOUD_HAS_ACTIVITY, '0' );
+	wp2pcl_reset_failed_backup( $operation );
 
 	WP2PcloudNotifier::backup_failed( 'The server ended the process while the archives were being created (no progress for ' . $silent_for . 's; PHP runs as "' . $sapi . '").' );
+}
 
-	return true;
+
+/**
+ * Show why a restore did not (completely) work, instead of "Backup - restored!".
+ *
+ * @param string $reason Reason.
+ *
+ * @return void
+ */
+function wp2pcl_restore_failed( string $reason ): void {
+
+	wp2pclouddebugger::log( '== ERROR == restore: ' . esc_html( $reason ) );
+	wp2pcloudlogger::info( "<span style='color: red' class='pcl_transl' data-i10nk='error'>ERROR</span>: " . esc_html( $reason ) );
+	wp2pcloudfuncs::set_stored_val( PCLOUD_HAS_ACTIVITY, '1' );
+}
+
+
+/**
+ * Put the plugin back to idle after a failed backup.
+ *
+ * @param array $operation Operation row of the failed backup.
+ *
+ * @return void
+ */
+function wp2pcl_reset_failed_backup( array $operation ): void {
+
+	wp2pcloudfuncs::set_operation();
+
+	// The settings page hides the log while there is "no activity". Up to 2.0.12 this was set
+	// to '0' here, so the reason for the failure was written but never seen.
+	wp2pcloudfuncs::set_stored_val( PCLOUD_HAS_ACTIVITY, '1' );
+
+	// Otherwise the scheduler starts the same backup again on its next 2-minute run, forever.
+	if ( 'auto' === ( $operation['mode'] ?? '' ) ) {
+		wp2pcloudfuncs::set_stored_val( PCLOUD_LAST_BACKUPDT, time() );
+	}
+}
+
+
+/**
+ * End a backup that cannot be completed: reset, clean up, show and send the reason.
+ *
+ * @param array  $operation Operation row of the failed backup.
+ * @param string $reason    Reason.
+ *
+ * @return void
+ */
+function wp2pcl_backup_aborted( array $operation, string $reason ): void {
+
+	wp2pclouddebugger::log( '== ERROR == backup aborted: ' . esc_html( $reason ) );
+	wp2pcloudlogger::info( "<span style='color: red' class='pcl_transl' data-i10nk='error'>ERROR</span>: " . esc_html( $reason ) );
+
+	( new wp2pcloudfilebackup( __DIR__ ) )->clear_all_tmp_files();
+
+	wp2pcl_reset_failed_backup( $operation );
+
+	WP2PcloudNotifier::backup_failed( $reason );
+}
+
+
+/**
+ * How long one `zipping` or `extract` step may work.
+ *
+ * Short in the browser poll, which has to answer. Long in WP-Cron, which only comes round every
+ * two minutes; if the server ends such a request earlier, only the seconds since the last commit
+ * are lost, and the following steps stay below the limit that was hit.
+ *
+ * @param string $lock_via How the step is serialised: 'mysql' or 'transient'.
+ *
+ * @return float Seconds.
+ */
+function wp2pcl_zip_step_seconds( string $lock_via ): float {
+
+	$cron    = wp_doing_cron();
+	$seconds = floatval( apply_filters( 'pcloud_zip_step_seconds', $cron ? 600 : 15, $cron ) );
+
+	// Stay below a limit that is already known, instead of running into it once per backup.
+	$limit = WP2PcloudServerCheck::request_limit();
+	if ( $limit > 0 ) {
+		$seconds = min( $seconds, max( 10.0, $limit * 0.7 ) );
+	}
+
+	// The fallback lock expires after 30 s, after which a second worker would join in.
+	return max( 1.0, min( $seconds, 'mysql' === $lock_via ? 3600.0 : 15.0 ) );
 }
 
 
@@ -1336,6 +1610,7 @@ function wp2pcl_event_processor(): array {
 		$lock_via  = 'mysql';
 	} elseif ( '0' === (string) $got_lock ) {
 		// Someone else holds it right now.
+		wp2pcl_zip_step_is_hung( $operation );
 		$result['status'] = 0;
 		$result['busy']   = true;
 		return array(
@@ -1358,14 +1633,14 @@ function wp2pcl_event_processor(): array {
 	}
 
 	// Re-read under the lock: the copy fetched above may predate another worker's last write.
-	$operation = wp2pcloudfuncs::get_operation();
+	$operation = wp2pcl_fresh_operation();
 
 	try {
 
-	if ( 'upload' === $operation['operation'] ) {
+	if ( 'upload' === $operation['operation'] && 'zipping' !== $operation['state'] ) {
 		wp2pclouddebugger::log( 'uploading' );
 	} else {
-		if ( 'nothing' !== $operation['operation'] ) {
+		if ( 'nothing' !== $operation['operation'] && 'zipping' !== $operation['state'] ) {
 			wp2pclouddebugger::log( 'wp2pcl_event_processor() - op:' . $operation['operation'] );
 		}
 	}
@@ -1392,6 +1667,22 @@ function wp2pcl_event_processor(): array {
 
 				$operation['state'] = 'uploading_chunks';
 				wp2pcloudfuncs::set_operation( $operation );
+
+			} elseif ( 'upload' === $operation['operation'] && 'zipping' === $operation['state'] ) {
+
+				$file_op = new wp2pcloudfilebackup( $plugin_path_base );
+
+				try {
+					$operation = $file_op->zip_step( $operation, wp2pcl_zip_step_seconds( $lock_via ) );
+				} catch ( WP2PcloudZipAbortedException $e ) {
+					// The operation row belongs to a newer backup now; do not touch it.
+					wp2pclouddebugger::log( 'zip step left: ' . $e->getMessage() );
+				} catch ( Exception $e ) {
+					wp2pcl_backup_aborted( $operation, $e->getMessage() );
+					$operation = wp2pcloudfuncs::get_operation();
+				}
+
+				$result['status'] = 0;
 
 			} elseif ( 'upload' === $operation['operation'] && 'preparing' === $operation['state'] ) {
 
@@ -1457,6 +1748,11 @@ function wp2pcl_event_processor(): array {
 					if ( ! isset( $upload_files[ $current_file ] ) ) {
 
 						wp2pcl_backup_completed( $operation, $upload_files );
+
+					} elseif ( '' !== ( $problem = wp2pcl_archive_problem( rtrim( $plugin_path_base, '/' ) . '/tmp/' . $upload_files[ $current_file ], $operation ) ) ) { // phpcs:ignore
+
+						wp2pcl_backup_aborted( $operation, $problem );
+						$operation = wp2pcloudfuncs::get_operation();
 
 					} else {
 
@@ -1614,10 +1910,37 @@ function wp2pcl_event_processor(): array {
 
 							if ( $newoffset >= $size ) {
 
+								// It may have been removed or replaced while this request was sending it.
+								$problem = wp2pcl_archive_problem( $path, $operation );
+								if ( '' !== $problem ) {
+									wp2pcl_backup_aborted( $operation, $problem );
+									return array(
+										'operation' => wp2pcloudfuncs::get_operation(),
+										'result'    => array( 'status' => 1, 'message' => $problem ),
+									);
+								}
+
 								$filename = basename( $upload_files[ $current_file ] );
 
 								$file_op = new wp2pcloudfilebackup( $plugin_path_base );
-								$file_op->save( $upload_id, $filename, $folder_id );
+
+								try {
+									$file_op->save( $upload_id, $filename, $folder_id, (int) $size );
+								} catch ( WP2PcloudBackupException $e ) {
+									// The offset is already at the end, so the next step only repeats the save.
+									$operation['save_failures'] = intval( $operation['save_failures'] ?? 0 ) + 1;
+									if ( $operation['save_failures'] >= 10 ) {
+										wp2pcl_backup_aborted( $operation, $e->getMessage() );
+										$operation = wp2pcloudfuncs::get_operation();
+									} else {
+										wp2pcloudfuncs::set_operation( $operation );
+										sleep( min( 2 * $operation['save_failures'], 10 ) );
+									}
+									return array(
+										'operation' => $operation,
+										'result'    => array( 'status' => 1, 'message' => $e->getMessage() ),
+									);
+								}
 
 								wp2pclouddebugger::log( '[ ' . $current_file . ' ] File upload completed!' );
 
@@ -1647,7 +1970,7 @@ function wp2pcl_event_processor(): array {
 									$operation['current_file'] = $new_file_index;
 									$operation['upload_id']    = $upload->uploadid;
 									$operation['failures']     = 0;
-									unset( $operation['session_restarts'] ); // Per-file budget.
+									unset( $operation['session_restarts'], $operation['save_failures'] ); // Per-file budget.
 									$operation['offset']       = 0;
 
 									wp2pcloudfuncs::set_operation( $operation );
@@ -1669,33 +1992,69 @@ function wp2pcl_event_processor(): array {
 
 			} elseif ( 'download' === $operation['operation'] && 'extract' === $operation['state'] ) {
 
-				wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='start_extr_file_folders'>Start extracting files and folders, please wait...</span>" );
-
 				$file_op = new wp2pcloudfilerestore();
 
-				$archives = json_decode( $operation['archives'], true );
-				if ( is_array( $archives ) ) {
-					foreach ( $archives as $archive ) {
-						$file_op->extract( PCLOUD_TEMP_DIR . '/' . $archive['name'] );
+				try {
+					if ( empty( $operation['unzip'] ) ) {
+
+						wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='start_extr_file_folders'>Start extracting files and folders, please wait...</span>" );
+
+						// All of them first: a damaged backup must not leave a half-restored site behind.
+						$archives = json_decode( $operation['archives'], true );
+						foreach ( is_array( $archives ) ? $archives : array() as $archive ) {
+							$problem = $file_op->archive_problem( PCLOUD_TEMP_DIR . '/' . $archive['name'], intval( $archive['size'] ) );
+							if ( '' !== $problem ) {
+								throw new WP2PcloudRestoreException( $problem );
+							}
+						}
 					}
+
+					$operation = $file_op->extract_step( $operation, wp2pcl_zip_step_seconds( $lock_via ) );
+
+				} catch ( WP2PcloudRestoreException $e ) {
+
+					$file_op->remove_files( PCLOUD_TEMP_DIR . '/001_archive.zip' ); // Empties the whole directory.
+					wp2pcloudfuncs::set_operation();
+					wp2pcl_restore_failed( 'nothing was restored, the site has not been changed: ' . $e->getMessage() );
+
+					return array(
+						'operation' => wp2pcloudfuncs::get_operation(),
+						'result'    => array( 'status' => 1, 'message' => $e->getMessage() ),
+					);
 				}
 
-				// v2.0.12: "files only" restores skip the database step entirely. A missing
-				// key (restore started on an older version) keeps the old behaviour.
-				if ( '0' === (string) ( $operation['restore_db'] ?? '1' ) ) {
-					wp2pclouddebugger::log( 'restore: database step skipped (files only)' );
-					$operation['state'] = 'cleanup';
-				} else {
-					$operation['state'] = 'restoredb';
+				if ( 'done' === $operation['unzip']['phase'] ) {
+
+					if ( $operation['unzip']['problems'] > 0 ) {
+						$operation['restore_problems'][] = $operation['unzip']['problems'] . ' file(s) could not be restored, see the debug log';
+					}
+
+					// v2.0.12: "files only" restores skip the database step entirely. A missing
+					// key (restore started on an older version) keeps the old behaviour.
+					if ( '0' === (string) ( $operation['restore_db'] ?? '1' ) ) {
+						wp2pclouddebugger::log( 'restore: database step skipped (files only)' );
+						$operation['state'] = 'cleanup';
+					} else {
+						$operation['state'] = 'restoredb';
+					}
+					wp2pcloudfuncs::set_operation( $operation );
 				}
-				wp2pcloudfuncs::set_operation( $operation );
+
+				$result['status'] = 0;
 
 			} elseif ( 'download' === $operation['operation'] && 'restoredb' === $operation['state'] ) {
 
 				wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='start_extr_db'>Start reconstructing the database, please wait...</span>" );
 
+				// While wp_options is being rewritten the scheduler would read the operation and the
+				// schedule of the backup, and could start a new one in the middle of the restore.
+				wp2pcl_lock_start();
+
 				$file_op = new wp2pcloudfilerestore();
-				$file_op->restore_db();
+				$problem = $file_op->restore_db();
+				if ( '' !== $problem ) {
+					$operation['restore_problems'][] = $problem;
+				}
 
 				$operation['state'] = 'cleanup';
 				wp2pcloudfuncs::set_operation( $operation );
@@ -1715,7 +2074,11 @@ function wp2pcl_event_processor(): array {
 
 				wp2pcloudfuncs::set_operation();
 
-				wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='bk_restored'>Backup - restored! You can refresh the page now!</span>" );
+				if ( empty( $operation['restore_problems'] ) ) {
+					wp2pcloudlogger::info( "<span class='pcl_transl' data-i10nk='bk_restored'>Backup - restored! You can refresh the page now!</span>" );
+				} else {
+					wp2pcl_restore_failed( 'the backup was restored only partly: ' . implode( '; ', (array) $operation['restore_problems'] ) );
+				}
 
 			} elseif ( 'download' === $operation['operation'] && 'download_chunks' === $operation['state'] ) {
 
@@ -1876,6 +2239,17 @@ function wp2pcl_perform_auto_backup(): void {
 
 	if ( 'init' === $operation['state'] ) {
 
+		// The state stays "init" during the database dump. If that takes longer than two minutes,
+		// the next cron run must not start the same backup a second time.
+		if ( ! wp2pcl_lock_start() ) {
+			wp2pclouddebugger::log( 'wp2pcl_perform_auto_backup() - already being started by another worker' );
+			return;
+		}
+		$operation = wp2pcl_fresh_operation();
+		if ( 'upload' !== ( $operation['operation'] ?? '' ) || 'init' !== ( $operation['state'] ?? '' ) ) {
+			return;
+		}
+
 		pcl_verify_directory_structure();
 
 		wp2pclouddebugger::log( 'wp2pcl_perform_auto_backup() - op:init !' );
@@ -1911,15 +2285,14 @@ function wp2pcl_perform_auto_backup(): void {
 			// v2.0.12: up to 2.0.11 this escaped the cron worker as an uncaught exception. The
 			// thrower has already reset the operation; mark the attempt so the scheduler does
 			// not re-zip the whole site on the very next 2-minute tick, and tell the owner.
-			wp2pclouddebugger::log( 'cron: backup exception caught: ' . $e->getMessage() );
-			wp2pcloudfuncs::set_operation();
-			wp2pcloudfuncs::set_stored_val( PCLOUD_LAST_BACKUPDT, time() );
-			wp2pcloudfuncs::set_stored_val( PCLOUD_HAS_ACTIVITY, '0' );
-			WP2PcloudNotifier::backup_failed( $e->getMessage() );
+			wp2pcl_backup_aborted( array( 'mode' => 'auto' ), $e->getMessage() );
 			return;
 		}
 
 		wp2pcloudfuncs::set_stored_val( PCLOUD_HAS_ACTIVITY, '1' );
+
+		// Go straight on with the archives instead of waiting for the next cron run.
+		wp2pcl_event_processor();
 
 	} else {
 
@@ -2099,6 +2472,18 @@ function wp2pcl_run_pcloud_backup_hook(): void {
 		&& isset( $operation['mode'] )
 		&& 'auto' === $operation['mode'];
 
+	// Archiving can take hours on a slow server; keep a manual backup going as well when its
+	// browser tab has been closed or throttled.
+	$zipping = 'upload' === ( $operation['operation'] ?? '' ) && 'zipping' === ( $operation['state'] ?? '' );
+
+	// The same for a restore that has begun to change the site: it must not stop half-way.
+	$restoring = 'download' === ( $operation['operation'] ?? '' ) && in_array( $operation['state'] ?? '', array( 'extract', 'restoredb', 'cleanup' ), true );
+
+	if ( $zipping || $restoring ) {
+		wp2pcl_event_processor();
+		return;
+	}
+
 	if ( $auto_in_progress ) {
 		wp2pclouddebugger::log( 'cron_hook() - auto backup in progress (state=' . ( $operation['state'] ?? '?' ) . '), continuing.' );
 		wp2pcl_perform_auto_backup();
@@ -2119,6 +2504,10 @@ function wp2pcl_run_pcloud_backup_hook(): void {
 	);
 
 	if ( isset( $operation['operation'] ) && ( 'nothing' === $operation['operation'] ) ) {
+
+		if ( ! wp2pcl_lock_start() || 'nothing' !== ( wp2pcl_fresh_operation()['operation'] ?? 'nothing' ) ) {
+			return; // A restore is rewriting the database, or a backup has just been started.
+		}
 
 		wp2pclouddebugger::log( 'wp2pcl_run_pcloud_backup_hook() - op:nothing, going to init !' );
 
@@ -2317,6 +2706,7 @@ function wp2pcl_uninstall(): void {
 	delete_transient( 'wp2pcl_notify_fail_sent' );
 	delete_option( PCLOUD_OPERATION );
 	delete_option( PCLOUD_HAS_ACTIVITY );
+	delete_option( PCLOUD_SERVER_FACTS );
 	delete_option( PCLOUD_LOG );
 	delete_option( PCLOUD_DBG_LOG );
 	delete_option( PCLOUD_NOTIFICATIONS );

@@ -17,7 +17,7 @@ class WP2PcloudFuncs {
 	 * The host's own `memory_limit` in megabytes, captured before we lift it to -1.
 	 *
 	 * -1 means the host itself was already unlimited; 0 means "not captured yet".
-	 * See get_zip_memory_budget_mb() for why we keep this.
+	 * Reported in the debug log by environment_snapshot().
 	 *
 	 * @var int
 	 */
@@ -30,8 +30,7 @@ class WP2PcloudFuncs {
 
 		// Remember what the host was willing to give us BEFORE we raise the ceiling.
 		// Lifting memory_limit to -1 stops PHP from aborting mid-backup, but it also
-		// removes the only signal we had about how much RAM this container actually
-		// has. Callers that need a working budget use get_zip_memory_budget_mb().
+		// removes the only signal we had about how much RAM this container actually has.
 		if ( 0 === self::$host_memory_limit_mb ) {
 			self::$host_memory_limit_mb = self::get_memory_limit();
 		}
@@ -375,51 +374,6 @@ class WP2PcloudFuncs {
 	}
 
 	/**
-	 * Working memory budget, in megabytes, for deciding when to close a ZIP archive
-	 * and start the next one. ALWAYS returns a positive number.
-	 *
-	 * Why this exists (regression fixed in 2.0.7): set_execution_limits() raises
-	 * `memory_limit` to -1, after which get_memory_limit() reports -1 and the caller
-	 * in create_zip() disabled memory-based splitting entirely (PHP_INT_MAX). The
-	 * whole site then went into a single archive built by one synchronous
-	 * save_as_file() call — no intermediate flushes, no log output for the duration,
-	 * and no ceiling at which PHP would stop itself. On a memory-capped container the
-	 * kernel OOM killer or the php-fpm request_terminate_timeout ends the worker with
-	 * no PHP error at all, which is exactly how a large-site backup "hangs" forever.
-	 *
-	 * An unlimited `memory_limit` is a licence not to crash — it is not a promise of
-	 * infinite RAM. So we budget against the host's ORIGINAL limit, and fall back to a
-	 * conservative default when the host was unlimited to begin with.
-	 *
-	 * @return int Megabytes. Always > 0.
-	 */
-	public static function get_zip_memory_budget_mb(): int {
-
-		// Prefer the limit the host had before set_execution_limits() lifted it.
-		$limit_mb = self::$host_memory_limit_mb;
-
-		// Not captured yet (create_zip reached before any set_execution_limits call):
-		// read the live value, which is still the host's own at that point.
-		if ( 0 === $limit_mb ) {
-			$limit_mb = self::get_memory_limit();
-		}
-
-		if ( $limit_mb > 0 ) {
-			$budget = (int) round( $limit_mb * 0.7 );
-		} else {
-			// Host itself is unlimited. Assume a mainstream container size rather than
-			// pretending we can grow without bound.
-			$budget = 256;
-		}
-
-		// Never let the budget fall below the point where a single archive is pointless,
-		// and never trust a filter to hand back something unusable.
-		$budget = (int) apply_filters( 'pcloud_zip_memory_budget_mb', $budget, $limit_mb );
-
-		return $budget > 32 ? $budget : 32;
-	}
-
-	/**
 	 * Snapshot of the runtime facts that decide whether a backup survives.
 	 *
 	 * Collected for the debug log so a support ticket arrives with the environment
@@ -444,7 +398,6 @@ class WP2PcloudFuncs {
 				? self::$host_memory_limit_mb . 'M'
 				: 'unlimited',
 			'memory_limit mutable' => $changeable,
-			'zip split budget'    => self::get_zip_memory_budget_mb() . 'M',
 			'max_execution_time'  => ( false === $time_limit ) ? '?' : (string) $time_limit,
 			'peak memory'         => self::format_bytes( memory_get_peak_usage( true ) ),
 		);

@@ -657,25 +657,51 @@ jQuery(
 			}
 		);
 
-		makeBackUpBtn.on(
-			'dblclick',
-			() =>
-			{
-				$.post(
-					ajax_url + '&method=start_backup',
-					{
-						'wp2pcl_nonce': wp2pcl_nonce
-					}
-				);
-			}
-		);
-
 		/**
 		 * CHECK ACTIVITY ->
 		 * CHECK ACTIVITY ->
 		 */
 		let backupLogWin = $( '.log_show' );
 
+		/**
+		 * What to expect from this server, before and during a backup ( see WP2PcloudServerCheck ).
+		 * The texts carry values, so setTranslations() cannot fill them in.
+		 */
+		let shownNotices = '';
+		function renderServerNotices( notices )
+		{
+			const box = $( '#wp2pcl_server_notices' );
+			if ( ! box.length || ! notices || ! Array.isArray( notices.items ) ) {
+				return;
+			}
+
+			// Only touch the page when something changed: this runs with every poll.
+			const signature = JSON.stringify( notices ) + ( transl[currentLang] ? currentLang : '' );
+			if ( signature === shownNotices ) {
+				return;
+			}
+			shownNotices = signature;
+
+			const text = ( n ) => {
+				let str = ( transl[currentLang] && transl[currentLang][n.key] ) || n.text;
+				Object.keys( n.values || {} ).forEach( ( k ) => { str = str.replace( '%' + k + '%', n.values[k] ); } );
+				return str;
+			};
+
+			box.find( 'h4' ).text( text( notices.title ) );
+			const list = box.find( 'ul' ).empty();
+			notices.items.forEach( ( n ) => { list.append( $( '<li></li>' ).toggleClass( 'wp2pcl-warn', !! n.warn ).text( text( n ) ) ); } );
+			box.toggle( notices.items.length > 0 );
+
+			// Next to the button before a backup, under the progress log while something runs.
+			if ( notices.title.key === 'srv_ttl_before' ) {
+				box.insertBefore( makeBackUpBtn );
+			} else {
+				box.insertAfter( backupLogWin );
+			}
+		}
+
+		let wasActive    = false; // a running backup/restore was seen by an earlier poll
 		let pollInFlight = false; // one get_log poll at a time per page, whatever calls us
 		function pclCheckActivity( recheck )
 		{
@@ -701,6 +727,8 @@ jQuery(
 
 					backupLogWin.html( data.log );
 
+					renderServerNotices( data['notices'] );
+
 					if (parseInt( data['hasactivity'] ) === 0) {
 						backupLogWin.hide();
 					} else {
@@ -717,6 +745,12 @@ jQuery(
 						backupLogWin.show();
 					}
 
+					// Finished or failed since the last poll: allow a new start without a page reload.
+					if ( typeof data['operation'] === "undefined" && wasActive ) {
+						wasActive = false;
+						$( '.backup-file' ).add( makeBackUpBtn ).attr( 'disabled', false ).removeClass( 'disabled' );
+					}
+
 					if (typeof data['perc'] !== "undefined") {
 
 						let percHTML    = '';
@@ -725,8 +759,16 @@ jQuery(
 						let hasActivity = false;
 
 						if (typeof data['operation'] !== "undefined") {
-							if (data['operation']['operation'] === 'upload') {
+							if (data['operation']['operation'] === 'upload' && data['operation']['state'] === 'zipping') {
+								percHTML         = '<div><span class="pcl_transl" data-i10nk="zip_progress">Compressing files</span> ( ' + data['sizefancy'] + ' ): </div>';
+								log_reader_timer = 500;
+								hasActivity      = true;
+							} else if (data['operation']['operation'] === 'upload') {
 								percHTML         = '<div><span class="pcl_transl" data-i10nk="uploading2pcloud">Uploading to pCloud</span> ( ' + data['sizefancy'] + ' ): </div>'
+								log_reader_timer = 500;
+								hasActivity      = true;
+							} else if (data['operation']['operation'] === 'download' && data['operation']['state'] === 'extract') {
+								percHTML         = '<div><span class="pcl_transl" data-i10nk="unzip_progress">Unpacking the backup</span> ( ' + data['sizefancy'] + ' ): </div>';
 								log_reader_timer = 500;
 								hasActivity      = true;
 							} else if (data['operation']['operation'] === 'download') {
@@ -737,6 +779,7 @@ jQuery(
 						}
 
 						if (hasActivity) {
+							wasActive = true;
 							makeBackUpBtn.attr( 'disabled', 'disabled' );
 							makeBackUpBtn.addClass( 'disabled' );
 							backupBtns.attr( 'disabled', 'disabled' );

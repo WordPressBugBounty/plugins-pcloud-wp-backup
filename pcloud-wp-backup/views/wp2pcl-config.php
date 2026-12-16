@@ -277,6 +277,8 @@ if ( count( $recent_notifications ) > 0 ) {
 
 			<div class="wp2pcloud-register-wrap">
 				<?php if ( $has_zip_ext_installed && $has_finfo_ext_installed && $has_pdo_ext_installed && $has_json_ext_installed ) : ?>
+				<!-- Filled by wp2pcl.js with every poll, see WP2PcloudServerCheck::notices() -->
+				<div id="wp2pcl_server_notices" style="display: none"><h4></h4><ul></ul></div>
 				<button type="button" id="run_wp_backup_now" class="button pcl_transl" data-i10nk="cta_backup_now">Make
 					backup now
 				</button>
